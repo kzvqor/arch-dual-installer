@@ -4893,6 +4893,7 @@ import json
 import os
 import re
 import shutil
+import shlex
 import subprocess
 import sys
 import time
@@ -5017,16 +5018,18 @@ def layout(svc, menu):
 
 
 def get_menu():
-    """(svc, menu, entries) для Happ в трее или None, если Happ не запущен."""
+    """Find the current Happ tray item; cached DBus paths are only hints."""
+    items = tray_items()
+    # Happ may recreate its StatusNotifierItem after changing state in its UI.
+    # Never trust a cached service/path unless it is still registered.
     try:
         with open(CACHE) as f:
-            svc, menu = json.load(f)
-        ent = layout(svc, menu)
-        if ent is not None:
-            return svc, menu, ent
-    except (OSError, ValueError):
-        pass
-    for svc, path in tray_items():
+            cached = tuple(json.load(f))
+        if not any(svc == cached[0] for svc, _path in items):
+            os.unlink(CACHE)
+    except (OSError, ValueError, TypeError, IndexError):
+        cached = None
+    for svc, path in items:
         if not is_happ(svc, path):
             continue
         menu = menu_path(svc, path)
@@ -5038,6 +5041,11 @@ def get_menu():
             except OSError:
                 pass
             return svc, menu, ent
+    # Remove stale menu references so the next call always discovers anew.
+    try:
+        os.unlink(CACHE)
+    except OSError:
+        pass
     return None
 
 
@@ -5083,9 +5091,14 @@ def launch():
         except OSError:
             pass
     if exe:
-        subprocess.Popen(exe, shell=True, start_new_session=True,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return True
+        try:
+            argv = shlex.split(exe)
+            if argv:
+                subprocess.Popen(argv, start_new_session=True,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return True
+        except (OSError, ValueError):
+            pass
     return False
 
 
@@ -5097,19 +5110,31 @@ def toggle():
         return  # предыдущее переключение ещё идёт - клик игнорируем
     st, entry, m = current()
     if m is None:
+        # При изменении состояния из самого Happ tray-item иногда перерегистрируется
+        # с задержкой. Сначала ждём его, чтобы не считать VPN недоступным.
         if happ_running():
-            # Happ уже запущен, но его меню в трее не видно - второй раз не запускаем
-            print("happ-vpn: Happ запущен, но его значка/меню в трее нет. Запусти: happ-vpn debug", file=sys.stderr)
+            for _ in range(10):
+                nap(0.5)
+                st, entry, m = current()
+                if m is not None:
+                    break
+        if m is None and happ_running():
+            print("happ-vpn: Happ работает, но не зарегистрировал меню в трее. Проверь: happ-vpn debug", file=sys.stderr)
             return
-        if not launch():
-            print("happ-vpn: Happ не найден", file=sys.stderr)
-            return
-        for _ in range(40):
-            nap(0.5)
-            if get_menu():
-                break
-        nap(2)
-        st, entry, m = current()
+        if m is None:
+            if not launch():
+                print("happ-vpn: Happ не найден", file=sys.stderr)
+                return
+            for _ in range(40):
+                nap(0.5)
+                st, entry, m = current()
+                if m is not None:
+                    break
+            if m is None:
+                print("happ-vpn: Happ запущен, но меню не появилось. Проверь: happ-vpn debug", file=sys.stderr)
+                return
+            nap(1)
+            st, entry, m = current()
     if entry is None:
         print("happ-vpn: в меню Happ нет пункта подключения. Запусти: happ-vpn debug", file=sys.stderr)
         return
@@ -5740,14 +5765,20 @@ gh_asset() {
 }
 # install_pkg ССЫЛКА ИМЯ [sums] - готовый .pkg.tar.zst
 install_pkg() {
-  local f="/tmp/$2.pkg.tar.zst"
+  local d f rc=0
+  d="$(mktemp -d /tmp/install-pkg.XXXXXX)" || return 1
+  chmod 700 "$d"
+  f="$d/$2.pkg.tar.zst"
   if ! fetch "$1" "$f" "${3:-}"; then
     echo "!! $2 не скачался ($1)."
     echo "!! Скачай .pkg.tar.zst вручную и открой его двойным щелчком в Files (Super+E)."
+    rm -rf -- "$d"
     return 0
   fi
-  pacman -U --noconfirm "$f" || echo "!! $2 не установился (скрипт продолжает работу)"
-  rm -f "$f"
+  pacman -U --noconfirm "$f" || rc=$?
+  rm -rf -- "$d"
+  [ "$rc" -eq 0 ] || echo "!! $2 не установился (скрипт продолжает работу)"
+  return 0
 }
 install_photocraft() {
   local u
@@ -5758,16 +5789,43 @@ install_photocraft() {
   echo "!! https://github.com/storytold/photocraft/releases и открой его в Files (Super+E)"
   return 0
 }
-install_limusic() {
-  local real
-  aur_install Limusic limusic-bin limusic || return 0
-  # раньше AppImage запускался с этой переменной (иначе WebKit может давать чёрное окно) - сохраняем это
-  real="$(command -v limusic || true)"
-  if [ -n "$real" ] && [ "$real" != /usr/local/bin/limusic ]; then
-    printf '#!/bin/sh\nexport WEBKIT_DISABLE_DMABUF_RENDERER=1\nexec %s "$@"\n' "$real" > /usr/local/bin/limusic
-    chmod 755 /usr/local/bin/limusic
-  fi
-}
+# Удалить старые приложения, которые заменены/больше не нужны (пользовательские миры Minecraft не трогаем).
+old_pkgs="$(pacman -Qq 2>/dev/null | grep -E '^(limusic|limusic-bin|prismlauncher|prismlauncher-bin)$' || true)"
+if [ -n "$old_pkgs" ]; then pacman -Rns --noconfirm $old_pkgs || echo "!! не удалось удалить старые Limusic/Prisma Launcher пакеты"; fi
+rm -f /usr/local/bin/limusic /usr/share/applications/limusic.desktop
+rm -f /usr/share/applications/org.prismlauncher.PrismLauncher.desktop /usr/share/applications/prismlauncher.desktop
+
+# ytm-rs: официальный Arch-пакет из GitHub Releases
+ytm_asset="$(gh_asset grapedjuice/ytm-rs 'ytm-rs-[^/]*-x86_64\.pkg\.tar\.zst$')"
+if [ -n "$ytm_asset" ]; then
+  install_pkg "$ytm_asset" ytm-rs
+else
+  echo "!! ytm-rs: не нашёл Arch-пакет в последнем релизе; установи вручную с https://github.com/grapedjuice/ytm-rs/releases"
+fi
+
+# Sober (Roblox): официальный Flatpak из Flathub
+pacman -S --needed --noconfirm flatpak || echo "!! Flatpak не установился; Sober пропущен"
+if command -v flatpak >/dev/null 2>&1; then
+  flatpak remote-add --system --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo \
+    || echo "!! не удалось подключить Flathub"
+  flatpak install --system --assumeyes flathub org.vinegarhq.Sober \
+    || echo "!! Sober не установился (можно повторить: flatpak install flathub org.vinegarhq.Sober)"
+fi
+
+# Отдельный пользовательский ярлык Sober гарантирует, что Roblox появится в wofi.
+mkdir -p "$H/.local/share/applications"
+cat > "$H/.local/share/applications/sober.desktop" <<'SOBERDESK'
+[Desktop Entry]
+Type=Application
+Name=Sober (Roblox)
+Comment=Roblox для Linux через Sober
+Exec=flatpak run org.vinegarhq.Sober
+Icon=org.vinegarhq.Sober
+Terminal=false
+Categories=Game;
+SOBERDESK
+chown "$U:$G" "$H/.local/share/applications/sober.desktop" 2>/dev/null || true
+
 install_pkg https://github.com/Happ-proxy/happ-desktop/releases/latest/download/Happ.linux.x64.pkg.tar.zst happ
 # иконка Happ для waybar: цветная (вкл) и серая (выкл) - берутся из самого пакета Happ
 happ_icons="$(pacman -Ql happ 2>/dev/null | awk '{print $2}' | grep -iE '(icons|pixmaps)/.*\.(png|svg)$|happ[^/]*\.(png|svg)$' || true)"
@@ -5801,7 +5859,6 @@ GENEOF
 chown "$U:$G" "$H/.config/waybar/happ-on.png" "$H/.config/waybar/happ-off.png" 2>/dev/null || true
 install_photocraft
 aur_install ONLYOFFICE onlyoffice-bin || true
-install_limusic
 # VLC и qView: ставим, но в wofi они не показываются (в allow-списке ниже их нет)
 echo "=== VLC и qView ==="
 pacman -S --noconfirm --needed vlc || echo "!! VLC не установился (скрипт продолжает работу)"
@@ -5841,7 +5898,7 @@ if [ ! -f "$H/.config/wofi-allow.txt" ]; then
 fi
 extra_pkgs="$(grep -vE '^[[:space:]]*(#|$)' "$H/.config/wofi-allow.txt" | grep -v '\.desktop$' || true)"
 extra_desk="$(grep -E '\.desktop$' "$H/.config/wofi-allow.txt" || true)"
-allow="$( { for p in steam telegram-desktop happ firefox photocraft zed zed-editor zed-preview $AUR_OK $extra_pkgs; do pacman -Ql "$p" 2>/dev/null; done \
+allow="$( { for p in steam telegram-desktop happ firefox photocraft ytm-rs zed zed-editor zed-preview $AUR_OK $extra_pkgs; do pacman -Ql "$p" 2>/dev/null; done \
   | awk '{print $2}' | grep '^/usr/share/applications/.*\.desktop$' | while read -r f; do basename "$f"; done
   printf '%s\n' meta-clean.desktop $extra_desk; } )"
 mkdir -p "$H/.local/share/applications"
@@ -5857,7 +5914,7 @@ for f in /usr/share/applications/*.desktop; do
     awk '/^NoDisplay=/{next} {print} !d && /^\[Desktop Entry\]/{print "NoDisplay=true"; d=1}' "$f"; } > "$t"
 done
 chown -R "$U:$G" "$H/.local" 2>/dev/null || true
-rm -f "$H/.cache/wofi-drun"
+rm -f "$H/.cache/wofi-drun" "$H/.local/share/applications/org.prismlauncher.PrismLauncher.desktop" "$H/.local/share/applications/prismlauncher.desktop"
 
 # ================= чистка =================
 echo "=== Чистка мусора ==="
@@ -5865,7 +5922,6 @@ orph="$(pacman -Qdtq 2>/dev/null || true)"
 [ -z "$orph" ] || pacman -Rns --noconfirm $orph || true
 pacman -Sc --noconfirm >/dev/null 2>&1 || true
 journalctl --vacuum-size=50M >/dev/null 2>&1 || true
-rm -f /tmp/*.pkg.tar.zst
 rm -rf "$H/.cache/thumbnails"
 
 echo
@@ -5873,6 +5929,7 @@ echo "Готово. ПЕРЕЗАГРУЗИСЬ (reboot). После входа �
 echo "NVIDIA: драйверы удалены, nouveau/nvidia заблокированы, карта отключена при загрузке - работает только Intel."
 echo "Профили питания: кнопка справа в waybar (энергосбережение / баланс / производительность)."
 echo "Happ VPN: иконка слева от раскладки в waybar - клик включает/выключает VPN (сервер выбери один раз в самом Happ)."
+echo "ytm-rs: YouTube Music; Sober: Roblox (Flathub). Prisma Launcher и Limusic удалены."
 echo "Обои: положи картинки в ~/Pictures/wall (светлые аниме-обои дадут вид как на фото)."
 echo "Визуализатор: открой терминал и набери  cava"
 echo
