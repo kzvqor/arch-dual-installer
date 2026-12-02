@@ -22,15 +22,15 @@ pacman -Syu --noconfirm --needed sudo
 nv="$(pacman -Qq 2>/dev/null | grep -E '^(nvidia|lib32-nvidia|opencl-nvidia|lib32-opencl-nvidia)' || true)"
 [ -z "$nv" ] || pacman -Rns --noconfirm $nv || true
 pacman -S --noconfirm --needed \
-  hyprland hyprland-guiutils xdg-desktop-portal-hyprland xorg-xwayland qt6-wayland \
+  hyprland hyprland-guiutils xdg-desktop-portal-hyprland xdg-desktop-portal-gtk xorg-xwayland qt6-wayland \
   alacritty waybar wofi swaybg zed \
-  pipewire pipewire-pulse wireplumber \
+  pipewire pipewire-pulse pipewire-alsa wireplumber alsa-lib playerctl \
   brightnessctl grim slurp wl-clipboard \
   ttf-dejavu ttf-font-awesome noto-fonts-emoji papirus-icon-theme adwaita-icon-theme lxqt-policykit ttf-jetbrains-mono-nerd ttf-nerd-fonts-symbols \
-  python-gobject gtk3 mesa vulkan-intel power-profiles-daemon libpulse networkmanager gtk-layer-shell udisks2 xdg-utils xdg-user-dirs \
+  python-gobject gtk3 mesa vulkan-intel power-profiles-daemon libpulse networkmanager gtk-layer-shell udisks2 xdg-utils xdg-user-dirs desktop-file-utils \
   fastfetch chafa cava nano curl dosfstools exfatprogs ntfs-3g mat2 bubblewrap perl-image-exiftool \
   firefox firefox-i18n-ru telegram-desktop \
-  jre21-openjdk
+  flatpak webkit2gtk-4.1
 echo "=== Steam ==="
 pacman -S --noconfirm --needed steam lib32-mesa lib32-vulkan-intel \
   || echo "!! Steam не установился (скрипт продолжает работу)"
@@ -69,9 +69,6 @@ if command -v mkinitcpio >/dev/null 2>&1; then mkinitcpio -P || echo "!! mkinitc
 # профили питания (меню производительности)
 systemctl enable power-profiles-daemon.service >/dev/null 2>&1 || echo "!! не удалось включить power-profiles-daemon"
 systemctl start power-profiles-daemon.service >/dev/null 2>&1 || true
-
-# Prism Launcher больше не нужен: убрать, если уже установлен
-if pacman -Q prismlauncher >/dev/null 2>&1; then pacman -Rns --noconfirm prismlauncher || echo "!! не удалось удалить prismlauncher"; fi
 
 # сеть: меню Wi-Fi работает через NetworkManager (включаем, только если нет другого сетевого сервиса)
 if ! systemctl is-active --quiet NetworkManager.service; then
@@ -1293,7 +1290,7 @@ class FilesWindow(Gtk.Window):
         def work():
             r = subprocess.run(["udisksctl", "unmount", "-b", d["path"]], capture_output=True, text=True)
             if r.returncode == 0:
-                GLib.idle_add(self.say, "Отключено: " + d["label"], False)
+                GLib.idle_add(self.say, "Отключено: " + (d["label"] or d["title"]), False)
                 if self.cwd and d["mp"] and self.cwd.startswith(d["mp"]):
                     GLib.idle_add(self.load, HOME)
                 GLib.idle_add(self.refresh_devices)
@@ -4883,17 +4880,20 @@ chmod 755 /usr/local/bin/performance-status
 cat > /usr/local/bin/happ-vpn <<'EOF_HAPP'
 #!/usr/bin/env python3
 # happ-vpn - включить/выключить VPN в Happ из waybar, ничего не открывая.
-# Нажимает пункт "Подключить/Отключить" в меню значка Happ в трее (DBus).
+# Нажимает пункт "Подключить/Отключить" в меню значка Happ в трее (DBus),
+# учитывает реальное состояние сети (TUN / системный прокси) и восстанавливает зависший трей.
 #   happ-vpn toggle      - переключить
 #   happ-vpn icon        - путь к иконке для waybar (вкл/выкл)
 #   happ-vpn label-line  - JSON для плавной надписи вкл/выкл
-#   happ-vpn debug       - показать, что скрипт видит в меню Happ
+#   happ-vpn debug       - показать, что скрипт видит в меню Happ и сети
 import fcntl
+import glob
 import json
 import os
 import re
-import shutil
 import shlex
+import shutil
+import signal as py_signal
 import subprocess
 import sys
 import time
@@ -4903,19 +4903,57 @@ K = float(os.environ.get("HAPP_VPN_TIME_SCALE", "1"))
 CFG = os.path.expanduser("~/.config/waybar")
 CACHE = RUN + "/happ-vpn.item"
 LABEL_FILE = RUN + "/happ-vpn.label"
+STATE_FILE = RUN + "/happ-vpn.state"
 WATCHER = "org.kde.StatusNotifierWatcher"
 SNI = "org.kde.StatusNotifierItem"
 DM = "com.canonical.dbusmenu"
 ME = os.environ.get("HAPP_VPN_SELF", "/usr/local/bin/happ-vpn")
 
-# пункт "отключить" есть в меню -> сейчас подключено; пункт "подключить" -> отключено
-DISC = re.compile(r"disconnect|отключ|выключ|turn\s*off|stop|остановит", re.I)
-CONN = re.compile(r"connect|подключ|включ|turn\s*on|start|запуст", re.I)
-SKIP = re.compile(r"startup|autostart|автозап|автозагр|auto|авто|settings|настрой|quit|exit|выход|window|окно", re.I)
+# Строго разделяем статусные строки ("Disconnected"/"Отключено") и кнопки действия ("Disconnect"/"Отключить")
+STATUS_OFF = re.compile(r"^\s*(?:disconnected|not\s+connected|offline|отключен[оа]?|отключ[её]н|не\s+подключен[оа]?|выключен[оа]?)\s*$", re.I)
+STATUS_ON = re.compile(r"^\s*(?:connected|online|подключен[оа]?|подключ[её]н|включен[оа]?)\s*$", re.I)
+DISC_ACT = re.compile(r"(?:\bdisconnect\b(?!ed)|\bturn\s*off\b|\bdisable\b|\bstop\b|\bотключить\b|\bвыключить\b|\bостановить\b)", re.I)
+CONN_ACT = re.compile(r"(?:\bconnect\b(?!ed)|\bturn\s*on\b|\benable\b|\bstart\b|\bподключить\b|\bвключить\b|\bзапустить\b)", re.I)
+VPN_WORD = re.compile(r"(?:\bvpn\b|\bproxy\b|\btunnel\b|туннел|прокси|подключ|включ)", re.I)
+SKIP = re.compile(r"(?:\bstartup\b|\bautostart\b|auto[- ]?connect|автозап|автозагр|автоподкл|\bsettings\b|настрой|\bquit\b|\bexit\b|выход|\bwindow\b|окно|\bshow\b|\bhide\b|показать|скрыть|\brouting\b|маршрут)", re.I)
 
 
 def nap(sec):
     time.sleep(sec * K)
+
+
+def atomic_write(path, text):
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def invalidate_cache():
+    try:
+        os.remove(CACHE)
+    except OSError:
+        pass
+
+
+def read_state():
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            v = f.read().strip()
+        return v if v in ("on", "off") else None
+    except OSError:
+        return None
+
+
+def write_state(st):
+    if st in ("on", "off"):
+        atomic_write(STATE_FILE, st)
 
 
 def run(*args, timeout=4):
@@ -4981,7 +5019,8 @@ def is_happ(svc, path):
         pid = pid[0] if isinstance(pid, list) else pid
         try:
             with open("/proc/%s/cmdline" % pid, "rb") as f:
-                return b"happ" in f.read().lower()
+                cmd = f.read().lower()
+            return b"happ" in cmd and b"happ-vpn" not in cmd
         except OSError:
             pass
     return False
@@ -4992,114 +5031,335 @@ def menu_path(svc, path):
     return unwrap(d) if ok and d else None
 
 
-def layout(svc, menu):
-    run("call", svc, menu, DM, "AboutToShow", "i", "0")
-    ok, d = run("call", svc, menu, DM, "GetLayout", "iias", "0", "10", "0")
+def sni_info(svc, path):
+    info = {}
+    for prop in ("IconName", "OverlayIconName", "Title", "Status", "ToolTip"):
+        ok, d = run("get-property", svc, path, SNI, prop, timeout=2)
+        if ok and d:
+            info[prop] = unwrap(d)
+    return info
+
+
+def collect_nodes(node, out):
+    for ch in unwrap(node[2]):
+        n = find_node(ch)
+        if not n:
+            continue
+        props = {k: unwrap(v) for k, v in unwrap(n[1]).items()}
+        children = unwrap(n[2])
+        lbl = re.sub(r"[_&]", "", str(props.get("label", ""))).strip()
+        ts = props.get("toggle-state", -1)
+        try:
+            ts = int(ts)
+        except (TypeError, ValueError):
+            ts = -1
+        out.append({
+            "id": unwrap(n[0]),
+            "label": lbl,
+            "enabled": props.get("enabled", True) is not False,
+            "visible": props.get("visible", True) is not False,
+            "sep": props.get("type") == "separator",
+            "toggle_type": str(props.get("toggle-type", "") or ""),
+            "toggle_state": ts,
+            "sub": bool(children),
+        })
+        if children:
+            collect_nodes(n, out)
+
+
+def layout(svc, menu, refresh=False):
+    if refresh:
+        ok, upd = run("call", svc, menu, DM, "AboutToShow", "i", "0")
+        need_upd = False
+        if ok and upd:
+            u = unwrap(upd)
+            if isinstance(u, list) and u:
+                need_upd = bool(unwrap(u[0]))
+            elif isinstance(u, bool):
+                need_upd = u
+        if need_upd:
+            nap(0.08)
+    ok, d = run("call", svc, menu, DM, "GetLayout", "iias", "0", "-1", "0")
+    if not ok or not d:
+        ok, d = run("call", svc, menu, DM, "GetLayout", "iias", "0", "10", "0")
     if not ok or not d:
         return None
     node = find_node(d.get("data") if isinstance(d, dict) else d)
     if not node:
         return None
     out = []
-    for ch in unwrap(node[2]):
-        n = find_node(ch)
-        if not n:
-            continue
-        props = {k: unwrap(v) for k, v in unwrap(n[1]).items()}
-        out.append({
-            "id": unwrap(n[0]),
-            "label": re.sub(r"[_&]", "", str(props.get("label", ""))),
-            "enabled": props.get("enabled", True) is not False,
-            "visible": props.get("visible", True) is not False,
-            "sep": props.get("type") == "separator",
-            "sub": bool(unwrap(n[2])),
-        })
+    collect_nodes(node, out)
+    # Qt QDBusMenu иногда отдаёт пустое меню до первого AboutToShow(0)
+    if not out and not refresh:
+        return layout(svc, menu, refresh=True)
     return out
 
 
-def get_menu():
-    """Find the current Happ tray item; cached DBus paths are only hints."""
-    items = tray_items()
-    # Happ may recreate its StatusNotifierItem after changing state in its UI.
-    # Never trust a cached service/path unless it is still registered.
+def get_menu(refresh=False):
+    """(svc, menu, entries, path) для Happ в трее или None, если Happ не найден."""
     try:
-        with open(CACHE) as f:
-            cached = tuple(json.load(f))
-        if not any(svc == cached[0] for svc, _path in items):
-            os.unlink(CACHE)
-    except (OSError, ValueError, TypeError, IndexError):
-        cached = None
-    for svc, path in items:
+        with open(CACHE, encoding="utf-8") as f:
+            cached = json.load(f)
+        if isinstance(cached, list) and len(cached) >= 2:
+            svc, menu = cached[0], cached[1]
+            path = cached[2] if len(cached) >= 3 else "/StatusNotifierItem"
+            ent = layout(svc, menu, refresh=refresh)
+            if ent:
+                return svc, menu, ent, path
+    except (OSError, ValueError):
+        pass
+    invalidate_cache()
+    for svc, path in tray_items():
         if not is_happ(svc, path):
             continue
         menu = menu_path(svc, path)
-        ent = layout(svc, menu) if menu else None
-        if ent is not None:
-            try:
-                with open(CACHE, "w") as f:
-                    json.dump([svc, menu], f)
-            except OSError:
-                pass
-            return svc, menu, ent
-    # Remove stale menu references so the next call always discovers anew.
-    try:
-        os.unlink(CACHE)
-    except OSError:
-        pass
+        ent = layout(svc, menu, refresh=refresh) if menu else None
+        if ent:
+            atomic_write(CACHE, json.dumps([svc, menu, path]))
+            return svc, menu, ent, path
     return None
 
 
-def classify(entries):
-    cand = [e for e in entries
-            if e["visible"] and e["enabled"] and not e["sep"] and not e["sub"] and not SKIP.search(e["label"])]
-    for e in cand:
-        if DISC.search(e["label"]):
+def happ_pids():
+    """PID пользовательского GUI-процесса Happ (без happd и happ-vpn)."""
+    uid = os.getuid()
+    pids = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == os.getpid():
+            continue
+        try:
+            st = os.stat("/proc/%d" % pid)
+            if st.st_uid != uid:
+                continue
+            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                raw = f.read()
+            if not raw:
+                continue
+            args = [a.decode("utf-8", "ignore") for a in raw.split(b"\0") if a]
+            if not args:
+                continue
+            exe = os.path.basename(args[0]).lower()
+            exe_path = args[0].lower()
+            full = " ".join(args).lower()
+            if "happ-vpn" in full or exe in ("happd", "pgrep", "pkill", "sh", "bash", "dash"):
+                continue
+            if exe.startswith("happ") or "/happ/" in exe_path or "/happ-desktop" in exe_path:
+                pids.append(pid)
+        except OSError:
+            continue
+    return pids
+
+
+def happ_running():
+    pids = happ_pids()
+    if not pids:
+        return ""
+    lines = []
+    for p in pids:
+        try:
+            with open("/proc/%d/cmdline" % p, "rb") as f:
+                cmd = f.read().replace(b"\0", b" ").decode("utf-8", "ignore").strip()
+            lines.append("%d %s" % (p, cmd))
+        except OSError:
+            lines.append(str(p))
+    return "\n".join(lines)
+
+
+def kill_happ():
+    pids = happ_pids()
+    if not pids:
+        return
+    for p in pids:
+        try:
+            os.kill(p, py_signal.SIGTERM)
+        except OSError:
+            pass
+    for _ in range(30):
+        if not happ_pids():
+            break
+        nap(0.1)
+    for p in happ_pids():
+        try:
+            os.kill(p, py_signal.SIGKILL)
+        except OSError:
+            pass
+    invalidate_cache()
+
+
+def system_vpn_active():
+    """Проверяет реальное состояние VPN на уровне ОС (TUN-интерфейс или системный прокси)."""
+    ignore_if = ("lo", "docker", "veth", "br-", "virbr", "tailscale", "wg")
+    for path in glob.glob("/sys/class/net/*"):
+        iface = os.path.basename(path)
+        low = iface.lower()
+        if low.startswith(ignore_if):
+            continue
+        is_tun = os.path.exists(os.path.join(path, "tun_flags")) or low.startswith("happ")
+        if not is_tun:
+            continue
+        try:
+            with open(os.path.join(path, "flags"), encoding="utf-8") as f:
+                flags = int(f.read().strip(), 16)
+            oper = ""
+            op_path = os.path.join(path, "operstate")
+            if os.path.exists(op_path):
+                with open(op_path, encoding="utf-8") as f:
+                    oper = f.read().strip().lower()
+            if (flags & 0x1) and ((flags & 0x40) or oper != "down"):
+                return True, "tun:%s" % iface
+        except (OSError, ValueError):
+            continue
+
+    if happ_pids() and shutil.which("gsettings"):
+        try:
+            r = subprocess.run(["gsettings", "get", "org.gnome.system.proxy", "mode"],
+                               capture_output=True, text=True, timeout=1.5)
+            if r.returncode == 0 and r.stdout.strip().strip("'\"") == "manual":
+                return True, "gnome-proxy:manual"
+        except Exception:
+            pass
+    return False, "none"
+
+
+def sni_text(sni):
+    parts = []
+    if not sni:
+        return ""
+    for k in ("Title", "IconName", "OverlayIconName", "Status"):
+        v = sni.get(k)
+        if isinstance(v, str) and v:
+            parts.append(v)
+    tt = sni.get("ToolTip")
+    if isinstance(tt, list):
+        for item in tt:
+            u = unwrap(item)
+            if isinstance(u, str) and u:
+                parts.append(u)
+    elif isinstance(tt, str) and tt:
+        parts.append(tt)
+    return " ".join(parts)
+
+
+def classify(entries, sni=None):
+    vis = [e for e in entries if e["visible"] and not e["sep"] and not SKIP.search(e["label"])]
+    act = [e for e in vis if e["enabled"] and not e["sub"]]
+
+    # 1. Прямая кнопка действия в меню
+    for e in act:
+        if DISC_ACT.search(e["label"]) and not STATUS_OFF.match(e["label"]):
             return "on", e
-    for e in cand:
-        if CONN.search(e["label"]):
+    for e in act:
+        if CONN_ACT.search(e["label"]) and not STATUS_ON.match(e["label"]):
             return "off", e
-    return None, None
+
+    # 2. Переключатель с галочкой/радио (toggle-type / toggle-state)
+    for e in act:
+        if e.get("toggle_type") in ("checkmark", "radio") and e.get("toggle_state") in (0, 1):
+            if VPN_WORD.search(e["label"]) or not e["label"]:
+                return ("on" if e["toggle_state"] == 1 else "off"), e
+
+    # 3. Явный статус в неактивной строке меню или SNI ToolTip + кнопка-переключатель
+    hint_state = None
+    for e in vis:
+        if STATUS_OFF.match(e["label"]):
+            hint_state = "off"
+            break
+        if STATUS_ON.match(e["label"]):
+            hint_state = "on"
+            break
+    if hint_state is None and sni:
+        txt = sni_text(sni)
+        if re.search(r"\bdisconnected\b|отключен[оа]?|не\s+подключен", txt, re.I):
+            hint_state = "off"
+        elif re.search(r"\bconnected\b|подключен[оа]?", txt, re.I):
+            hint_state = "on"
+
+    fallback = next((e for e in act if VPN_WORD.search(e["label"])), None)
+    return hint_state, fallback
 
 
-def current():
-    """(состояние 'on'/'off', пункт меню для клика, данные меню)."""
-    m = get_menu()
+def current(refresh=False):
+    """(состояние 'on'/'off', пункт меню для клика, данные меню, sys_on)."""
+    sys_on, _ = system_vpn_active()
+    running = bool(happ_pids())
+    if not running and not sys_on:
+        return "off", None, None, False
+    m = get_menu(refresh=refresh)
     if not m:
-        return "off", None, None
-    st, entry = classify(m[2])
-    return (st or "off"), entry, m
+        return ("on" if sys_on else "off"), None, None, sys_on
+    svc, menu, ent, path = m
+    sni = sni_info(svc, path) if path else None
+    menu_st, entry = classify(ent, sni)
+    if sys_on:
+        st = "on"
+    elif menu_st == "off":
+        st = "off"
+    elif menu_st == "on":
+        txt = sni_text(sni)
+        if txt and re.search(r"\bdisconnected\b|отключен[оа]?|не\s+подключен", txt, re.I):
+            st = "off"
+        else:
+            st = "on"
+    else:
+        st = "off"
+    return st, entry, m, sys_on
 
 
 def signal(n):
     subprocess.run(["pkill", "-RTMIN+%d" % n, "-x", "waybar"], stderr=subprocess.DEVNULL)
 
 
-def happ_running():
-    r = subprocess.run(["pgrep", "-a", "-i", "-x", "happ"], capture_output=True, text=True)
-    return r.stdout.strip()
-
-
 def launch():
-    exe = shutil.which("happ")
+    exe = shutil.which("happ") or shutil.which("happ-desktop") or shutil.which("Happ")
     if not exe:
-        try:
-            with open("/usr/share/applications/happ.desktop") as f:
-                for line in f:
-                    if line.startswith("Exec="):
-                        exe = re.sub(r"\s%[a-zA-Z]", "", line[5:]).strip()
-                        break
-        except OSError:
-            pass
+        candidates = (
+            glob.glob(os.path.expanduser("~/.local/share/applications/*[Hh]app*.desktop"))
+            + glob.glob("/usr/share/applications/*[Hh]app*.desktop")
+        )
+        for desk in candidates:
+            try:
+                with open(desk, encoding="utf-8") as f:
+                    for line in f:
+                        if line.startswith("Exec="):
+                            exe = re.sub(r"\s+%[a-zA-Z]", "", line[5:]).strip()
+                            break
+            except OSError:
+                pass
+            if exe:
+                break
+    if not exe:
+        for p in ("/opt/happ/Happ", "/opt/Happ/Happ", "/opt/happ-desktop/happ-desktop"):
+            if os.path.isfile(p) and os.access(p, os.X_OK):
+                exe = p
+                break
     if exe:
         try:
             argv = shlex.split(exe)
-            if argv:
-                subprocess.Popen(argv, start_new_session=True,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                return True
-        except (OSError, ValueError):
-            pass
+            subprocess.Popen(argv, start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            subprocess.Popen(exe, shell=True, start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
     return False
+
+
+def click_entry(svc, menu, entry):
+    run("call", svc, menu, DM, "AboutToShow", "i", "0")
+    run("call", svc, menu, DM, "Event", "isvu", str(entry["id"]), "clicked", "s", "",
+        str(int(time.time()) & 0xFFFFFFFF))
+
+
+def wait_for_menu(timeout_steps=40):
+    for _ in range(timeout_steps):
+        nap(0.5)
+        st, entry, m, sys_on = current(refresh=True)
+        if m is not None and entry is not None:
+            return st, entry, m, sys_on
+    return "off", None, None, False
 
 
 def toggle():
@@ -5108,45 +5368,72 @@ def toggle():
         fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         return  # предыдущее переключение ещё идёт - клик игнорируем
-    st, entry, m = current()
-    if m is None:
-        # При изменении состояния из самого Happ tray-item иногда перерегистрируется
-        # с задержкой. Сначала ждём его, чтобы не считать VPN недоступным.
-        if happ_running():
-            for _ in range(10):
-                nap(0.5)
-                st, entry, m = current()
-                if m is not None:
-                    break
-        if m is None and happ_running():
-            print("happ-vpn: Happ работает, но не зарегистрировал меню в трее. Проверь: happ-vpn debug", file=sys.stderr)
-            return
-        if m is None:
+
+    st, entry, m, sys_on = current(refresh=True)
+    if m is None or entry is None:
+        if not happ_pids():
             if not launch():
                 print("happ-vpn: Happ не найден", file=sys.stderr)
                 return
-            for _ in range(40):
-                nap(0.5)
-                st, entry, m = current()
-                if m is not None:
-                    break
-            if m is None:
-                print("happ-vpn: Happ запущен, но меню не появилось. Проверь: happ-vpn debug", file=sys.stderr)
-                return
+            st, entry, m, sys_on = wait_for_menu(40)
             nap(1)
-            st, entry, m = current()
-    if entry is None:
+            st, entry, m, sys_on = current(refresh=True)
+        else:
+            # Happ запущен, но меню в трее пропало или зависло (часто после выключения из самого окна)
+            invalidate_cache()
+            nap(0.5)
+            st, entry, m, sys_on = current(refresh=True)
+            if (m is None or entry is None) and not sys_on:
+                kill_happ()
+                if not launch():
+                    print("happ-vpn: не удалось перезапустить Happ", file=sys.stderr)
+                    return
+                st, entry, m, sys_on = wait_for_menu(40)
+                nap(1)
+                st, entry, m, sys_on = current(refresh=True)
+
+    if entry is None or m is None:
         print("happ-vpn: в меню Happ нет пункта подключения. Запусти: happ-vpn debug", file=sys.stderr)
         return
+
     want = "off" if st == "on" else "on"
-    run("call", m[0], m[1], DM, "Event", "isvu", str(entry["id"]), "clicked", "s", "", str(int(time.time()) & 0xFFFFFFFF))
+    was_sys_on = sys_on
+    click_entry(m[0], m[1], entry)
+
     reached = False
-    for _ in range(12):
-        nap(1)
+    restarted = False
+    retried_stale = False
+    for i in range(24):
+        nap(0.5)
+        st2, entry2, m2, sys2 = current(refresh=True)
         signal(9)
-        if current()[0] == want:
+        # Если до клика VPN уже был выключен, но Qt-меню держало старую надпись "Disconnect",
+        # то после первого клика меню просыпается и показывает "Connect" — сразу жмём "Connect".
+        if (not retried_stale and want == "off" and not was_sys_on and not sys2
+                and st2 == "off" and entry2 is not None and m2 is not None):
+            retried_stale = True
+            want = "on"
+            click_entry(m2[0], m2[1], entry2)
+            continue
+        if st2 == want:
             reached = True
+            st = st2
             break
+        # Если хотели включить, но через 4 секунды зависший трей никак не отреагировал — перезапускаем GUI Happ.
+        if not restarted and i >= 7 and want == "on" and not sys2:
+            restarted = True
+            kill_happ()
+            if launch():
+                st3, entry3, m3, _ = wait_for_menu(30)
+                if entry3 is not None and m3 is not None:
+                    if st3 == "on":
+                        reached = True
+                        st = "on"
+                        break
+                    click_entry(m3[0], m3[1], entry3)
+
+    final_st = want if reached else current(refresh=False)[0]
+    write_state(final_st)
     signal(9)
     if reached:
         subprocess.Popen([ME, "label", want], start_new_session=True,
@@ -5154,8 +5441,7 @@ def toggle():
 
 
 def put_label(text, cls):
-    with open(LABEL_FILE, "w") as f:
-        json.dump({"text": text, "class": cls}, f, ensure_ascii=False)
+    atomic_write(LABEL_FILE, json.dumps({"text": text, "class": cls}, ensure_ascii=False))
     signal(8)
 
 
@@ -5176,14 +5462,30 @@ def label(state):
 
 def label_line():
     try:
-        with open(LABEL_FILE) as f:
+        with open(LABEL_FILE, encoding="utf-8") as f:
             print(f.read())
     except OSError:
         print('{"text": ""}')
 
 
+def toggle_busy():
+    try:
+        lk = open(RUN + "/happ-vpn-toggle.lock", "a+")
+        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(lk, fcntl.LOCK_UN)
+        lk.close()
+        return False
+    except OSError:
+        return True
+
+
 def icon():
-    st = current()[0]
+    st = current(refresh=False)[0]
+    prev = read_state()
+    write_state(st)
+    if prev in ("on", "off") and prev != st and not toggle_busy():
+        subprocess.Popen([ME, "label", st], start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     path = "%s/happ-%s.png" % (CFG, "on" if st == "on" else "off")
     if os.path.exists(path):
         print(path)
@@ -5192,6 +5494,8 @@ def icon():
 
 def debug():
     print("процесс Happ:", happ_running() or "не запущен")
+    sys_on, sys_reason = system_vpn_active()
+    print("состояние сети (OS):", "активен (%s)" % sys_reason if sys_on else "выключен")
     ok, _ = run("get-property", WATCHER, "/StatusNotifierWatcher", WATCHER, "IsStatusNotifierHostRegistered")
     print("StatusNotifierWatcher (waybar tray):", "есть" if ok else "НЕТ")
     items = tray_items()
@@ -5199,22 +5503,21 @@ def debug():
     for svc, path in items:
         print("--- значок", svc, path)
         print("  похож на Happ:", is_happ(svc, path))
-        for prop in ("Id", "Title", "Menu", "ItemIsMenu"):
+        for prop in ("Id", "Title", "Menu", "ItemIsMenu", "IconName", "Status", "ToolTip"):
             ok, d = run("get-property", svc, path, SNI, prop)
             print("  %s: %s" % (prop, json.dumps(d, ensure_ascii=False) if ok else "ошибка/нет свойства"))
         menu = menu_path(svc, path)
         if menu:
-            ok, d = run("call", svc, menu, DM, "GetLayout", "iias", "0", "10", "0")
+            ok, d = run("call", svc, menu, DM, "GetLayout", "iias", "0", "-1", "0")
             raw = json.dumps(d, ensure_ascii=False) if ok else "ошибка вызова GetLayout"
             print("  GetLayout:", raw[:1500])
-            ent = layout(svc, menu)
-            print("  разобрано пунктов:", None if ent is None else [(e["id"], e["label"]) for e in ent])
-    m = get_menu()
+            ent = layout(svc, menu, refresh=True)
+            print("  разобрано пунктов:", None if ent is None else [(e["id"], e["label"], e["toggle_state"]) for e in ent])
+    st, entry, m, _ = current(refresh=True)
     if m:
-        st, entry = classify(m[2])
         print("Happ найден. состояние:", st, "| кликаю по:", entry and entry["label"])
     else:
-        print("Happ в трее не найден")
+        print("Happ в трее не найден. итоговое состояние:", st)
 
 
 if __name__ == "__main__":
@@ -5222,6 +5525,9 @@ if __name__ == "__main__":
     if cmd == "toggle":
         toggle()
     elif cmd == "label":
+        if len(sys.argv) < 3 or sys.argv[2] not in ("on", "off"):
+            print("Использование: happ-vpn label on|off", file=sys.stderr)
+            sys.exit(2)
         label(sys.argv[2])
     elif cmd == "label-line":
         label_line()
@@ -5251,7 +5557,7 @@ local mod = "SUPER"
 hl.monitor({ output = "", mode = "preferred", position = "auto", scale = "auto" })
 
 hl.on("hyprland.start", function()
-  hl.exec_cmd("dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP")
+  hl.exec_cmd("dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_DATA_DIRS")
   hl.exec_cmd("sh ~/.config/hypr/wallpaper.sh")
   hl.exec_cmd("waybar")
   hl.exec_cmd("lxqt-policykit-agent")
@@ -5472,7 +5778,7 @@ w "$H/.config/waybar/config.jsonc" <<'EOF'
   },
   "image#happ": {
     "exec": "/usr/local/bin/happ-vpn icon",
-    "interval": 4,
+    "interval": 2,
     "size": 14,
     "signal": 9,
     "on-click": "/usr/local/bin/happ-vpn toggle"
@@ -5688,6 +5994,9 @@ EOF
 grep -qF '38;5;150m' "$H/.bashrc" 2>/dev/null || cat >> "$H/.bashrc" <<'EOF'
 PS1='\[\e[38;5;150m\]\u \[\e[38;5;107m\]\w \[\e[0m\]\$ '
 EOF
+grep -qF '.local/bin' "$H/.bashrc" 2>/dev/null || cat >> "$H/.bashrc" <<'EOF'
+[ -d "$HOME/.local/bin" ] && case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) PATH="$HOME/.local/bin:$PATH" ;; esac
+EOF
 # автозапуск Hyprland на TTY1
 if ! grep -qsi 'hyprland' "$H/.bash_profile"; then
   [ -f "$H/.bash_profile" ] || echo '[ -f ~/.bashrc ] && . ~/.bashrc' > "$H/.bash_profile"
@@ -5741,13 +6050,17 @@ aur_install() {
   echo "!! $title: не нашёл в AUR ни один из пакетов: $*. Найди точное имя на https://aur.archlinux.org и впиши в скрипт."
   return 1
 }
-# убрать старые AppImage-установки (то, что раньше ставил install_appimage), чтобы не было двух копий
+# убрать старые AppImage-установки и прежнюю установку Limusic
 for b in onlyoffice limusic photocraft; do
   if [ -d "/opt/$b/squashfs-root" ] || [ -f "/opt/$b/app.AppImage" ]; then rm -rf "/opt/$b"; fi
   if [ -f "/usr/local/bin/$b" ] && grep -qE 'AppRun|app\.AppImage' "/usr/local/bin/$b" 2>/dev/null; then rm -f "/usr/local/bin/$b"; fi
   if [ -f "/usr/share/applications/$b.desktop" ] && ! pacman -Qo "/usr/share/applications/$b.desktop" >/dev/null 2>&1; then rm -f "/usr/share/applications/$b.desktop"; fi
   if [ -f "/usr/share/icons/hicolor/256x256/apps/$b.png" ] && ! pacman -Qo "/usr/share/icons/hicolor/256x256/apps/$b.png" >/dev/null 2>&1; then rm -f "/usr/share/icons/hicolor/256x256/apps/$b.png"; fi
 done
+for lp in limusic limusic-bin; do
+  if pacman -Q "$lp" >/dev/null 2>&1; then pacman -Rns --noconfirm "$lp" || true; fi
+done
+rm -f /usr/local/bin/limusic
 
 # fetch URL ФАЙЛ [sums] - скачать; с "sums" сверить SHA256 по SHA256SUMS.txt из того же релиза
 fetch() {
@@ -5761,74 +6074,88 @@ fetch() {
 # gh_asset РЕПО РЕГУЛЯРКА [?per_page=30] - ссылка на файл из последнего релиза на GitHub
 gh_asset() {
   curl -fsSL "https://api.github.com/repos/$1/releases${3:-/latest}" 2>/dev/null \
-    | grep -o 'https://[^"]*' | grep -E "$2" | head -n1 || true
+    | grep -o 'https://[^"]*' | grep -iE "$2" | head -n1 || true
 }
 # install_pkg ССЫЛКА ИМЯ [sums] - готовый .pkg.tar.zst
 install_pkg() {
-  local d f rc=0
-  d="$(mktemp -d /tmp/install-pkg.XXXXXX)" || return 1
-  chmod 700 "$d"
-  f="$d/$2.pkg.tar.zst"
+  local f="/tmp/$2.pkg.tar.zst" rc=0
   if ! fetch "$1" "$f" "${3:-}"; then
     echo "!! $2 не скачался ($1)."
     echo "!! Скачай .pkg.tar.zst вручную и открой его двойным щелчком в Files (Super+E)."
-    rm -rf -- "$d"
-    return 0
+    return 1
   fi
-  pacman -U --noconfirm "$f" || rc=$?
-  rm -rf -- "$d"
-  [ "$rc" -eq 0 ] || echo "!! $2 не установился (скрипт продолжает работу)"
-  return 0
+  pacman -U --noconfirm "$f" || { echo "!! $2 не установился (скрипт продолжает работу)"; rc=1; }
+  rm -f "$f"
+  return "$rc"
+}
+set_mime() { # ФАЙЛ.desktop тип...
+  local app="$1" t; shift
+  [ -f "$H/.config/mimeapps.list" ] || return 0
+  for t in "$@"; do
+    sed -i "\|^$t=|d" "$H/.config/mimeapps.list"
+    sed -i "/^\[Default Applications\]/a $t=$app" "$H/.config/mimeapps.list"
+  done
 }
 install_photocraft() {
   local u
   u="$(gh_asset storytold/photocraft 'x86_64.*\.pkg\.tar\.zst$')"
-  if [ -n "$u" ]; then install_pkg "$u" photocraft sums; return 0; fi
+  if [ -n "$u" ] && install_pkg "$u" photocraft sums; then return 0; fi
   aur_install PhotoCraft photocraft-bin photocraft && return 0
   echo "!! PhotoCraft: не нашёл сборку. Скачай .pkg.tar.zst (Linux x86_64) со страницы"
   echo "!! https://github.com/storytold/photocraft/releases и открой его в Files (Super+E)"
   return 0
 }
-# Удалить старые приложения, которые заменены/больше не нужны (пользовательские миры Minecraft не трогаем).
-old_pkgs="$(pacman -Qq 2>/dev/null | grep -E '^(limusic|limusic-bin|prismlauncher|prismlauncher-bin)$' || true)"
-if [ -n "$old_pkgs" ]; then pacman -Rns --noconfirm $old_pkgs || echo "!! не удалось удалить старые Limusic/Prisma Launcher пакеты"; fi
-rm -f /usr/local/bin/limusic /usr/share/applications/limusic.desktop
-rm -f /usr/share/applications/org.prismlauncher.PrismLauncher.desktop /usr/share/applications/prismlauncher.desktop
+install_ytm_rs() {
+  echo "=== ytm-rs ==="
+  local u
+  u="$(gh_asset grapedjuice/ytm-rs 'x86_64.*\.pkg\.tar\.zst$')"
+  if [ -n "$u" ] && install_pkg "$u" ytm-rs; then
+    return 0
+  fi
+  aur_install ytm-rs ytm-rs-bin ytm-rs && return 0
+  echo "=== ytm-rs (официальный установщик) ==="
+  if as_user sh -c 'curl -fsSL https://raw.githubusercontent.com/grapedjuice/ytm-rs/main/linux/install.sh | sh'; then
+    if [ -x "$H/.local/bin/ytm-rs" ] && [ ! -e /usr/local/bin/ytm-rs ]; then
+      ln -sf "$H/.local/bin/ytm-rs" /usr/local/bin/ytm-rs
+    fi
+    return 0
+  fi
+  echo "!! ytm-rs не установился (скрипт продолжает работу)"
+  return 0
+}
+install_sober() {
+  echo "=== Sober (Roblox) ==="
+  if ! command -v flatpak >/dev/null 2>&1; then
+    echo "!! Sober: flatpak не установлен"
+    return 0
+  fi
+  flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo \
+    || { echo "!! Sober: не удалось добавить репозиторий Flathub"; return 0; }
+  flatpak install -y --noninteractive flathub org.vinegarhq.Sober \
+    || { echo "!! Sober не установился (скрипт продолжает работу)"; return 0; }
+  if [ -f /var/lib/flatpak/exports/share/applications/org.vinegarhq.Sober.desktop ]; then
+    set_mime org.vinegarhq.Sober.desktop x-scheme-handler/roblox x-scheme-handler/roblox-player
+    as_user xdg-mime default org.vinegarhq.Sober.desktop x-scheme-handler/roblox 2>/dev/null || true
+    as_user xdg-mime default org.vinegarhq.Sober.desktop x-scheme-handler/roblox-player 2>/dev/null || true
+  fi
+}
 
-# ytm-rs: официальный Arch-пакет из GitHub Releases
-ytm_asset="$(gh_asset grapedjuice/ytm-rs 'ytm-rs-[^/]*-x86_64\.pkg\.tar\.zst$')"
-if [ -n "$ytm_asset" ]; then
-  install_pkg "$ytm_asset" ytm-rs
-else
-  echo "!! ytm-rs: не нашёл Arch-пакет в последнем релизе; установи вручную с https://github.com/grapedjuice/ytm-rs/releases"
-fi
-
-# Sober (Roblox): официальный Flatpak из Flathub
-pacman -S --needed --noconfirm flatpak || echo "!! Flatpak не установился; Sober пропущен"
-if command -v flatpak >/dev/null 2>&1; then
-  flatpak remote-add --system --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo \
-    || echo "!! не удалось подключить Flathub"
-  flatpak install --system --assumeyes flathub org.vinegarhq.Sober \
-    || echo "!! Sober не установился (можно повторить: flatpak install flathub org.vinegarhq.Sober)"
-fi
-
-# Отдельный пользовательский ярлык Sober гарантирует, что Roblox появится в wofi.
-mkdir -p "$H/.local/share/applications"
-cat > "$H/.local/share/applications/sober.desktop" <<'SOBERDESK'
-[Desktop Entry]
-Type=Application
-Name=Sober (Roblox)
-Comment=Roblox для Linux через Sober
-Exec=flatpak run org.vinegarhq.Sober
-Icon=org.vinegarhq.Sober
-Terminal=false
-Categories=Game;
-SOBERDESK
-chown "$U:$G" "$H/.local/share/applications/sober.desktop" 2>/dev/null || true
-
-install_pkg https://github.com/Happ-proxy/happ-desktop/releases/latest/download/Happ.linux.x64.pkg.tar.zst happ
+install_pkg https://github.com/Happ-proxy/happ-desktop/releases/latest/download/Happ.linux.x64.pkg.tar.zst happ || true
+happ_pkgs=""
+for hp in happ happ-desktop; do
+  if pacman -Q "$hp" >/dev/null 2>&1; then happ_pkgs="$happ_pkgs $hp"; fi
+done
+for unit in $([ -n "$happ_pkgs" ] && pacman -Ql $happ_pkgs 2>/dev/null | awk '{print $2}' | grep -E '/systemd/system/[^/]+\.service$' | xargs -r -n1 basename || true); do
+  systemctl enable --now "$unit" >/dev/null 2>&1 || echo "!! не удалось включить $unit"
+done
 # иконка Happ для waybar: цветная (вкл) и серая (выкл) - берутся из самого пакета Happ
-happ_icons="$(pacman -Ql happ 2>/dev/null | awk '{print $2}' | grep -iE '(icons|pixmaps)/.*\.(png|svg)$|happ[^/]*\.(png|svg)$' || true)"
+happ_icons=""
+if [ -n "$happ_pkgs" ]; then
+  happ_icons="$(pacman -Ql $happ_pkgs 2>/dev/null | awk '{print $2}' | grep -iE '(icons|pixmaps)/.*\.(png|svg)$|happ[^/]*\.(png|svg)$' || true)"
+fi
+if [ -z "$happ_icons" ]; then
+  happ_icons="$(find /opt /usr/share/icons /usr/share/pixmaps -maxdepth 4 -iname '*happ*' \( -iname '*.png' -o -iname '*.svg' \) 2>/dev/null || true)"
+fi
 mkdir -p "$H/.config/waybar"
 python3 - "$H/.config/waybar" $happ_icons <<'GENEOF' || echo "!! не смог сделать иконку Happ для waybar"
 import sys
@@ -5859,6 +6186,8 @@ GENEOF
 chown "$U:$G" "$H/.config/waybar/happ-on.png" "$H/.config/waybar/happ-off.png" 2>/dev/null || true
 install_photocraft
 aur_install ONLYOFFICE onlyoffice-bin || true
+install_ytm_rs
+install_sober
 # VLC и qView: ставим, но в wofi они не показываются (в allow-списке ниже их нет)
 echo "=== VLC и qView ==="
 pacman -S --noconfirm --needed vlc || echo "!! VLC не установился (скрипт продолжает работу)"
@@ -5868,14 +6197,6 @@ aur_install qView qview || true
 AUR_OK="${AUR_OK// qview/}"
 
 # приложения по умолчанию: фото -> qView, видео и аудио -> VLC (только если реально установились)
-set_mime() { # ФАЙЛ.desktop тип...
-  local app="$1" t; shift
-  [ -f "$H/.config/mimeapps.list" ] || return 0
-  for t in "$@"; do
-    sed -i "\|^$t=|d" "$H/.config/mimeapps.list"
-    sed -i "/^\[Default Applications\]/a $t=$app" "$H/.config/mimeapps.list"
-  done
-}
 qv="$(pacman -Ql qview 2>/dev/null | awk '{print $2}' | grep '/usr/share/applications/.*\.desktop$' | head -n1 | xargs -r basename || true)"
 if [ -n "$qv" ]; then
   set_mime "$qv" image/png image/jpeg image/gif image/webp image/bmp image/tiff image/avif image/x-icon image/heif
@@ -5888,6 +6209,7 @@ chown "$U:$G" "$H/.config/mimeapps.list" 2>/dev/null || true
 # OpenCode больше не нужен: убрать, если уже стоит
 rm -rf /opt/opencode /usr/local/bin/opencode /usr/share/applications/opencode.desktop /usr/share/icons/hicolor/256x256/apps/opencode.png
 gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor 2>/dev/null || true
+update-desktop-database -q /usr/share/applications "$H/.local/share/applications" 2>/dev/null || true
 
 # ================= wofi: в лаунчере только твои приложения =================
 # свой список для wofi: впиши в ~/.config/wofi-allow.txt имя пакета (zed) или файла (dev.zed.Zed.desktop), по одному в строке
@@ -5898,9 +6220,9 @@ if [ ! -f "$H/.config/wofi-allow.txt" ]; then
 fi
 extra_pkgs="$(grep -vE '^[[:space:]]*(#|$)' "$H/.config/wofi-allow.txt" | grep -v '\.desktop$' || true)"
 extra_desk="$(grep -E '\.desktop$' "$H/.config/wofi-allow.txt" || true)"
-allow="$( { for p in steam telegram-desktop happ firefox photocraft ytm-rs zed zed-editor zed-preview $AUR_OK $extra_pkgs; do pacman -Ql "$p" 2>/dev/null; done \
+allow="$( { for p in steam telegram-desktop happ happ-desktop firefox photocraft ytm-rs ytm-rs-bin zed zed-editor zed-preview $AUR_OK $extra_pkgs; do pacman -Ql "$p" 2>/dev/null; done \
   | awk '{print $2}' | grep '^/usr/share/applications/.*\.desktop$' | while read -r f; do basename "$f"; done
-  printf '%s\n' meta-clean.desktop $extra_desk; } )"
+  printf '%s\n' meta-clean.desktop ytm-rs.desktop org.vinegarhq.Sober.desktop $extra_desk; } )"
 mkdir -p "$H/.local/share/applications"
 for f in /usr/share/applications/*.desktop; do
   [ -e "$f" ] || continue
@@ -5914,7 +6236,7 @@ for f in /usr/share/applications/*.desktop; do
     awk '/^NoDisplay=/{next} {print} !d && /^\[Desktop Entry\]/{print "NoDisplay=true"; d=1}' "$f"; } > "$t"
 done
 chown -R "$U:$G" "$H/.local" 2>/dev/null || true
-rm -f "$H/.cache/wofi-drun" "$H/.local/share/applications/org.prismlauncher.PrismLauncher.desktop" "$H/.local/share/applications/prismlauncher.desktop"
+rm -f "$H/.cache/wofi-drun"
 
 # ================= чистка =================
 echo "=== Чистка мусора ==="
@@ -5922,6 +6244,7 @@ orph="$(pacman -Qdtq 2>/dev/null || true)"
 [ -z "$orph" ] || pacman -Rns --noconfirm $orph || true
 pacman -Sc --noconfirm >/dev/null 2>&1 || true
 journalctl --vacuum-size=50M >/dev/null 2>&1 || true
+rm -f /tmp/*.pkg.tar.zst
 rm -rf "$H/.cache/thumbnails"
 
 echo
@@ -5929,7 +6252,6 @@ echo "Готово. ПЕРЕЗАГРУЗИСЬ (reboot). После входа �
 echo "NVIDIA: драйверы удалены, nouveau/nvidia заблокированы, карта отключена при загрузке - работает только Intel."
 echo "Профили питания: кнопка справа в waybar (энергосбережение / баланс / производительность)."
 echo "Happ VPN: иконка слева от раскладки в waybar - клик включает/выключает VPN (сервер выбери один раз в самом Happ)."
-echo "ytm-rs: YouTube Music; Sober: Roblox (Flathub). Prisma Launcher и Limusic удалены."
 echo "Обои: положи картинки в ~/Pictures/wall (светлые аниме-обои дадут вид как на фото)."
 echo "Визуализатор: открой терминал и набери  cava"
 echo
