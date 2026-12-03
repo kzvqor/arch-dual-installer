@@ -11,29 +11,65 @@ H="/home/$U"
 G="$(id -gn "$U")"
 
 # ================= пакеты =================
-# multilib нужен только для Steam (32-бит библиотеки)
+# multilib нужен для Steam и 32-битных библиотек NVIDIA/Vulkan
 if ! grep -q '^\[multilib\]' /etc/pacman.conf; then
+  [ -f /etc/pacman.conf.bak ] || cp -p /etc/pacman.conf /etc/pacman.conf.bak
   sed -i '/^#\[multilib\]/,/^#Include/ s/^#//' /etc/pacman.conf
   grep -q '^\[multilib\]' /etc/pacman.conf \
     || printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> /etc/pacman.conf
 fi
 # Arch - rolling: без полного обновления ставить пакеты нельзя
 pacman -Syu --noconfirm --needed sudo
-nv="$(pacman -Qq 2>/dev/null | grep -E '^(nvidia|lib32-nvidia|opencl-nvidia|lib32-opencl-nvidia)' || true)"
-[ -z "$nv" ] || pacman -Rns --noconfirm $nv || true
+
+# Заголовки установленных ядер Arch (нужны для DKMS-модуля NVIDIA)
+hdrs=""
+for k in linux linux-lts linux-zen linux-hardened; do
+  if pacman -Q "$k" >/dev/null 2>&1 && pacman -Si "${k}-headers" >/dev/null 2>&1; then
+    hdrs="$hdrs ${k}-headers"
+  fi
+done
+[ -z "$hdrs" ] || pacman -S --noconfirm --needed $hdrs || echo "!! не удалось установить headers для ядра ($hdrs)"
+
+# Базовые пакеты, Hyprland, Intel UHD Graphics и рабочие программы
 pacman -S --noconfirm --needed \
-  hyprland hyprland-guiutils xdg-desktop-portal-hyprland xdg-desktop-portal-gtk xorg-xwayland qt6-wayland \
+  hyprland hyprland-guiutils xdg-desktop-portal-hyprland xorg-xwayland qt6-wayland \
   alacritty waybar wofi swaybg zed \
-  pipewire pipewire-pulse pipewire-alsa wireplumber alsa-lib playerctl \
+  pipewire pipewire-pulse wireplumber \
   brightnessctl grim slurp wl-clipboard \
   ttf-dejavu ttf-font-awesome noto-fonts-emoji papirus-icon-theme adwaita-icon-theme lxqt-policykit ttf-jetbrains-mono-nerd ttf-nerd-fonts-symbols \
-  python-gobject gtk3 mesa vulkan-intel power-profiles-daemon libpulse networkmanager gtk-layer-shell udisks2 xdg-utils xdg-user-dirs desktop-file-utils \
+  python-gobject gtk3 mesa mesa-utils vulkan-intel intel-media-driver intel-ucode vulkan-icd-loader egl-wayland \
+  power-profiles-daemon libpulse networkmanager gtk-layer-shell udisks2 xdg-utils xdg-user-dirs \
   fastfetch chafa cava nano curl dosfstools exfatprogs ntfs-3g mat2 bubblewrap perl-image-exiftool \
   firefox firefox-i18n-ru telegram-desktop \
-  flatpak webkit2gtk-4.1
-echo "=== Steam ==="
-pacman -S --noconfirm --needed steam lib32-mesa lib32-vulkan-intel \
-  || echo "!! Steam не установился (скрипт продолжает работу)"
+  jre21-openjdk prismlauncher
+
+echo "=== NVIDIA Optimus (GTX 1650 Mobile) + PRIME Render Offload ==="
+nv_mod=""
+for existing in nvidia-open-dkms nvidia-dkms nvidia-open nvidia nvidia-lts; do
+  if pacman -Q "$existing" >/dev/null 2>&1; then
+    nv_mod="$existing"
+    break
+  fi
+done
+if [ -z "$nv_mod" ]; then
+  for cand in nvidia-open-dkms nvidia-dkms nvidia-open nvidia; do
+    if pacman -Si "$cand" >/dev/null 2>&1; then
+      nv_mod="$cand"
+      break
+    fi
+  done
+fi
+if [ -n "$nv_mod" ]; then
+  pacman -S --noconfirm --needed "$nv_mod" nvidia-utils nvidia-prime nvidia-settings \
+    || echo "!! не удалось установить драйвер NVIDIA ($nv_mod) - рабочий стол останется на Intel"
+else
+  echo "!! не найден пакет драйвера NVIDIA в репозиториях - рабочий стол останется на Intel"
+fi
+
+echo "=== Steam и 32-битные библиотеки (Intel + NVIDIA) ==="
+pacman -S --noconfirm --needed \
+  steam ttf-liberation lib32-mesa lib32-vulkan-intel lib32-nvidia-utils lib32-vulkan-icd-loader \
+  || echo "!! Steam или часть 32-битных пакетов не установились (скрипт продолжает работу)"
 
 # ================= sudo =================
 usermod -aG wheel,video "$U"
@@ -41,30 +77,143 @@ printf '%%wheel ALL=(ALL:ALL) ALL\n' > /etc/sudoers.d/10-wheel
 chmod 440 /etc/sudoers.d/10-wheel
 visudo -cf /etc/sudoers.d/10-wheel >/dev/null || rm -f /etc/sudoers.d/10-wheel
 
-# ================= NVIDIA: отключена полностью, работает только Intel =================
-# 1) драйверы (nouveau/nvidia) не загружаются никогда
-cat > /etc/modprobe.d/disable-nvidia.conf <<'NVEOF'
-blacklist nouveau
-blacklist nvidia
-blacklist nvidia_drm
-blacklist nvidia_modeset
-blacklist nvidia_uvm
-blacklist nvidiafb
-blacklist i2c_nvidia_gpu
-install nouveau /bin/false
-options nouveau modeset=0
+# ================= NVIDIA Optimus: рабочий стол на Intel, игры на NVIDIA через PRIME =================
+# Убираем старые файлы отключения NVIDIA, если они остались от прошлых запусков
+rm -f /etc/modprobe.d/disable-nvidia.conf /etc/udev/rules.d/00-remove-nvidia.rules
+
+# Включаем DRM KMS для Wayland/PRIME и динамическое управление питанием RTD3 (карта спит в простое)
+if [ -f /etc/modprobe.d/nvidia.conf ] && [ ! -f /etc/modprobe.d/nvidia.conf.bak ] \
+   && ! grep -q '^# configured-by-install-optimus' /etc/modprobe.d/nvidia.conf 2>/dev/null; then
+  cp -p /etc/modprobe.d/nvidia.conf /etc/modprobe.d/nvidia.conf.bak
+fi
+cat > /etc/modprobe.d/nvidia.conf <<'NVEOF'
+# configured-by-install-optimus
+options nvidia_drm modeset=1 fbdev=1
+options nvidia NVreg_DynamicPowerManagement=0x02 NVreg_PreserveVideoMemoryAllocations=1 NVreg_TemporaryFilePath=/var/tmp
 NVEOF
-# 2) при загрузке ядро "забывает" само PCI-устройство NVIDIA: карта не видна системе и не питается
-cat > /etc/udev/rules.d/00-remove-nvidia.rules <<'NVEOF'
-# NVIDIA USB xHCI / Type-C UCSI / Audio / VGA-3D: удалить из системы
-ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x0c0330", ATTR{power/control}="auto", ATTR{remove}="1"
-ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x0c8000", ATTR{power/control}="auto", ATTR{remove}="1"
-ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x040300", ATTR{power/control}="auto", ATTR{remove}="1"
-ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x03[0-9]*", ATTR{power/control}="auto", ATTR{remove}="1"
-NVEOF
+
+# Правило udev для RTD3 (если пакет драйвера не поставил своё в /usr/lib/udev/rules.d)
+if [ ! -f /usr/lib/udev/rules.d/80-nvidia-pm.rules ]; then
+  if [ -f /etc/udev/rules.d/80-nvidia-pm.rules ] && [ ! -f /etc/udev/rules.d/80-nvidia-pm.rules.bak ] \
+     && ! grep -q '^# configured-by-install-optimus' /etc/udev/rules.d/80-nvidia-pm.rules 2>/dev/null; then
+    cp -p /etc/udev/rules.d/80-nvidia-pm.rules /etc/udev/rules.d/80-nvidia-pm.rules.bak
+  fi
+  cat > /etc/udev/rules.d/80-nvidia-pm.rules <<'PMUDEV'
+# configured-by-install-optimus
+ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x03[0-9]*", TEST=="power/control", ATTR{power/control}="auto"
+ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x040300", TEST=="power/control", ATTR{power/control}="auto"
+PMUDEV
+fi
+
+for nvs in nvidia-suspend.service nvidia-hibernate.service nvidia-resume.service; do
+  if systemctl list-unit-files "$nvs" >/dev/null 2>&1; then
+    systemctl enable "$nvs" >/dev/null 2>&1 || true
+  fi
+done
+
 udevadm control --reload 2>/dev/null || true
-# 3) чтобы nouveau не попал в initramfs
+# Пересобираем initramfs, чтобы в нём не осталось старого blacklist/disable-nvidia.conf
 if command -v mkinitcpio >/dev/null 2>&1; then mkinitcpio -P || echo "!! mkinitcpio вернул ошибку (проверь вручную)"; fi
+
+# ================= GRUB: параметры ядра для NVIDIA DRM / Wayland (вместо systemd-boot) =================
+# systemd-boot (/boot/loader) не используется; прописываем параметры в /etc/default/grub и обновляем grub.cfg
+if [ -f /etc/default/grub ]; then
+  [ -f /etc/default/grub.bak ] || cp -p /etc/default/grub /etc/default/grub.bak
+  python3 - /etc/default/grub <<'GRUBEOF'
+import re
+import shlex
+import sys
+
+path = sys.argv[1]
+with open(path, encoding="utf-8", errors="replace") as f:
+    lines = f.read().splitlines()
+
+def extract_rhs(rhs):
+    try:
+        parts = shlex.split(rhs, comments=True)
+        return " ".join(parts)
+    except ValueError:
+        val = rhs.strip()
+        if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+            val = val[1:-1]
+        return val
+
+def clean_tokens(raw, add_nvidia=False):
+    try:
+        tokens = shlex.split(raw)
+    except ValueError:
+        tokens = raw.split()
+    out = []
+    has_modeset = False
+    has_fbdev = False
+    for tok in tokens:
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            kn = k.replace("-", "_")
+            if kn == "nvidia_drm.modeset":
+                if v == "0":
+                    continue
+                has_modeset = True
+            elif kn == "nvidia_drm.fbdev":
+                if v == "0":
+                    continue
+                has_fbdev = True
+            elif kn in ("modprobe.blacklist", "rd.driver.blacklist"):
+                mods = [m for m in v.split(",") if m and m != "nouveau" and not m.startswith("nvidia")]
+                if not mods:
+                    continue
+                tok = f"{k}={','.join(mods)}"
+        elif tok == "nomodeset":
+            continue
+        out.append(tok)
+    if add_nvidia:
+        if not has_modeset:
+            out.append("nvidia_drm.modeset=1")
+        if not has_fbdev:
+            out.append("nvidia_drm.fbdev=1")
+    return " ".join(shlex.quote(t) if re.search(r'[\s"$`\\]', t) else t for t in out)
+
+out_lines = []
+found_default = False
+for line in lines:
+    m = re.match(r'^(\s*GRUB_CMDLINE_LINUX_DEFAULT)\s*=\s*(.*)$', line)
+    if m:
+        found_default = True
+        new_val = clean_tokens(extract_rhs(m.group(2)), add_nvidia=True)
+        out_lines.append(f'GRUB_CMDLINE_LINUX_DEFAULT="{new_val}"')
+        continue
+    m2 = re.match(r'^(\s*GRUB_CMDLINE_LINUX)\s*=\s*(.*)$', line)
+    if m2:
+        new_val = clean_tokens(extract_rhs(m2.group(2)), add_nvidia=False)
+        out_lines.append(f'GRUB_CMDLINE_LINUX="{new_val}"')
+        continue
+    out_lines.append(line)
+
+if not found_default:
+    out_lines.append('GRUB_CMDLINE_LINUX_DEFAULT="loglevel=3 quiet nvidia_drm.modeset=1 nvidia_drm.fbdev=1"')
+
+with open(path, "w", encoding="utf-8") as f:
+    f.write("\n".join(out_lines) + "\n")
+GRUBEOF
+
+  if command -v grub-mkconfig >/dev/null 2>&1; then
+    grub_cfg=""
+    if [ -f /boot/grub/grub.cfg ] || [ -d /boot/grub ]; then
+      grub_cfg="/boot/grub/grub.cfg"
+    elif [ -f /boot/grub2/grub.cfg ] || [ -d /boot/grub2 ]; then
+      grub_cfg="/boot/grub2/grub.cfg"
+    fi
+    if [ -n "$grub_cfg" ]; then
+      grub-mkconfig -o "$grub_cfg" || echo "!! grub-mkconfig вернул ошибку (проверь $grub_cfg вручную)"
+    else
+      echo "!! каталог /boot/grub не найден (примонтируй /boot и выполни: grub-mkconfig -o /boot/grub/grub.cfg)"
+    fi
+  else
+    echo "!! grub-mkconfig не найден (установи пакет grub и выполни: grub-mkconfig -o /boot/grub/grub.cfg)"
+  fi
+else
+  echo "!! /etc/default/grub не найден (если используешь GRUB, установи grub и перегенерируй grub.cfg)"
+fi
 
 # профили питания (меню производительности)
 systemctl enable power-profiles-daemon.service >/dev/null 2>&1 || echo "!! не удалось включить power-profiles-daemon"
@@ -86,6 +235,53 @@ if ! systemctl is-active --quiet NetworkManager.service; then
 fi
 
 # ================= системные утилиты =================
+cat > /usr/local/bin/detect-intel-drm <<'EOF'
+#!/bin/sh
+# Возвращает /dev/dri/cardX встроенной графики Intel (vendor 0x8086)
+for card in /sys/class/drm/card[0-9]*; do
+  case "${card##*/}" in *-* ) continue ;; esac
+  if [ -r "$card/device/vendor" ] && [ "$(cat "$card/device/vendor" 2>/dev/null)" = "0x8086" ]; then
+    printf '%s\n' "/dev/dri/${card##*/}"
+    exit 0
+  fi
+done
+exit 1
+EOF
+chmod 755 /usr/local/bin/detect-intel-drm
+
+cat > /usr/local/bin/nvidia-run <<'EOF'
+#!/bin/sh
+# Запуск приложения/игры на дискретной NVIDIA через PRIME Render Offload
+[ $# -gt 0 ] || exit 1
+if command -v prime-run >/dev/null 2>&1; then
+  exec prime-run "$@"
+fi
+export __NV_PRIME_RENDER_OFFLOAD=1
+export __VK_LAYER_NV_optimus=NVIDIA_only
+export __GLX_VENDOR_LIBRARY_NAME=nvidia
+exec "$@"
+EOF
+chmod 755 /usr/local/bin/nvidia-run
+
+cat > /usr/local/bin/wofi-exec <<'EOF'
+#!/bin/sh
+# Восстанавливает исходные XDG_DATA_* перед запуском приложения из изолированного wofi
+[ $# -gt 0 ] || exit 1
+if [ -n "${WOFI_ORIG_XDG_DATA_HOME:-}" ]; then
+  export XDG_DATA_HOME="$WOFI_ORIG_XDG_DATA_HOME"
+else
+  unset XDG_DATA_HOME
+fi
+if [ -n "${WOFI_ORIG_XDG_DATA_DIRS:-}" ]; then
+  export XDG_DATA_DIRS="$WOFI_ORIG_XDG_DATA_DIRS"
+else
+  unset XDG_DATA_DIRS
+fi
+unset WOFI_ORIG_XDG_DATA_HOME WOFI_ORIG_XDG_DATA_DIRS
+exec "$@"
+EOF
+chmod 755 /usr/local/bin/wofi-exec
+
 cat > /usr/local/bin/pkg-install <<'EOF2'
 #!/bin/sh
 f="$(readlink -f "$1")"
@@ -105,6 +301,15 @@ if pgrep -x wofi >/dev/null 2>&1; then
   pkill -x wofi
   exit 0
 fi
+WOFI_DATA="$HOME/.local/share/wofi-xdg"
+if [ -d "$WOFI_DATA/applications" ]; then
+  exec env \
+    WOFI_ORIG_XDG_DATA_HOME="${XDG_DATA_HOME:-}" \
+    WOFI_ORIG_XDG_DATA_DIRS="${XDG_DATA_DIRS:-}" \
+    XDG_DATA_HOME="$WOFI_DATA" \
+    XDG_DATA_DIRS="$WOFI_DATA" \
+    wofi --show drun
+fi
 exec wofi --show drun
 EOF
 chmod 755 /usr/local/bin/launcher.sh
@@ -113,6 +318,440 @@ cat > /usr/local/bin/hypr-launcher <<'EOF'
 exec /usr/local/bin/launcher.sh
 EOF
 chmod 755 /usr/local/bin/hypr-launcher
+
+cat > /usr/local/bin/sync-wofi-apps <<'EOF_WOFI'
+#!/usr/bin/python3
+import configparser
+import os
+import pwd
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+
+# Строит изолированный каталог ~/.local/share/wofi-xdg с ровно 5 разрешёнными ярлыками:
+#   1. Prism Launcher (Minecraft) -> NVIDIA PRIME
+#   2. Sober (Roblox)             -> NVIDIA PRIME
+#   3. Steam                      -> NVIDIA PRIME
+#   4. Firefox                    -> Intel
+#   5. HAPP                       -> Intel
+
+def target_user():
+    if len(sys.argv) > 1 and sys.argv[1]:
+        return pwd.getpwnam(sys.argv[1])
+    if os.geteuid() == 0 and os.environ.get("SUDO_USER"):
+        return pwd.getpwnam(os.environ["SUDO_USER"])
+    return pwd.getpwuid(os.getuid())
+
+
+PW = target_user()
+USER_NAME = PW.pw_name
+HOME = PW.pw_dir
+UID = PW.pw_uid
+GID = PW.pw_gid
+APPS_USER_DIR = os.path.join(HOME, ".local", "share", "applications")
+WOFI_XDG = os.path.join(HOME, ".local", "share", "wofi-xdg")
+WOFI_APPS = os.path.join(WOFI_XDG, "applications")
+WOFI_ICONS = os.path.join(WOFI_XDG, "icons")
+CACHE_FILE = os.path.join(HOME, ".cache", "wofi-drun")
+
+FLATPAK_APP_DIRS = [
+    os.path.join(HOME, ".local", "share", "flatpak", "exports", "share", "applications"),
+    "/var/lib/flatpak/exports/share/applications",
+]
+FLATPAK_ICON_DIRS = [
+    os.path.join(HOME, ".local", "share", "flatpak", "exports", "share", "icons"),
+    "/var/lib/flatpak/exports/share/icons",
+]
+SYS_APP_DIRS = [
+    "/usr/local/share/applications",
+    "/usr/share/applications",
+]
+
+
+def as_target_user(cmd):
+    if os.geteuid() == UID:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    return subprocess.run(
+        ["runuser", "-u", USER_NAME, "--", "env", f"HOME={HOME}", *cmd],
+        capture_output=True, text=True, timeout=10,
+    )
+
+
+def parse_desktop(path):
+    if not path or not os.path.isfile(path):
+        return {}
+    cp = configparser.ConfigParser(interpolation=None)
+    try:
+        cp.read(path, encoding="utf-8")
+        if "Desktop Entry" in cp:
+            return dict(cp["Desktop Entry"])
+    except Exception:
+        pass
+    return {}
+
+
+def clean_exec(raw):
+    # Убираем desktop field codes (%f, %F, %u, %U, %i, %c, %k и т.д.)
+    return re.sub(r"\s+%[fFuUdDnNickvm]", "", raw or "").strip()
+
+
+def resolve_icon_path(icon_name, extra_dirs):
+    if not icon_name:
+        return ""
+    if os.path.isabs(icon_name) and os.path.exists(icon_name):
+        return icon_name
+    candidates = []
+    for base in extra_dirs:
+        if not os.path.isdir(base):
+            continue
+        for root, _, files in os.walk(base):
+            for ext_rank, ext in enumerate((".svg", ".png", ".xpm")):
+                cand = icon_name + ext
+                if cand in files:
+                    full = os.path.join(root, cand)
+                    if ext == ".svg" or "scalable" in root:
+                        score = (2, 10000 - ext_rank)
+                    else:
+                        m = re.search(r"(\d+)x\d+", root)
+                        score = (1 if ext == ".png" else 0, int(m.group(1)) if m else 0)
+                    candidates.append((score, full))
+    if candidates:
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        return candidates[0][1]
+    return icon_name
+
+
+def cleanup_legacy_hidden():
+    # Удаляем старые заглушки # hidden-by-install, чтобы не скрывать приложения от других утилит (Files и т.п.)
+    if not os.path.isdir(APPS_USER_DIR):
+        return
+    for name in os.listdir(APPS_USER_DIR):
+        p = os.path.join(APPS_USER_DIR, name)
+        if not name.endswith(".desktop") or not os.path.isfile(p):
+            continue
+        try:
+            with open(p, encoding="utf-8", errors="ignore") as f:
+                first = f.readline()
+            if first.startswith("# hidden-by-install"):
+                os.remove(p)
+        except OSError:
+            pass
+
+
+def link_xdg_resources():
+    os.makedirs(WOFI_APPS, exist_ok=True)
+    os.makedirs(WOFI_ICONS, exist_ok=True)
+    for name in os.listdir(WOFI_APPS):
+        p = os.path.join(WOFI_APPS, name)
+        if os.path.islink(p) or os.path.isfile(p):
+            os.remove(p)
+    for sub in ("glib-2.0", "themes", "mime", "pixmaps"):
+        src = os.path.join("/usr/share", sub)
+        dst = os.path.join(WOFI_XDG, sub)
+        if os.path.lexists(dst):
+            if os.path.islink(dst) or os.path.isfile(dst):
+                os.unlink(dst)
+            else:
+                shutil.rmtree(dst, ignore_errors=True)
+        if os.path.exists(src):
+            os.symlink(src, dst)
+    for name in os.listdir(WOFI_ICONS):
+        p = os.path.join(WOFI_ICONS, name)
+        if os.path.islink(p):
+            os.unlink(p)
+        elif os.path.isdir(p):
+            shutil.rmtree(p, ignore_errors=True)
+    for idir in ("/usr/share/icons", os.path.join(HOME, ".local", "share", "icons")):
+        if not os.path.isdir(idir):
+            continue
+        for theme in os.listdir(idir):
+            src = os.path.join(idir, theme)
+            dst = os.path.join(WOFI_ICONS, theme)
+            if os.path.isdir(src) and not os.path.lexists(dst):
+                os.symlink(src, dst)
+
+
+def write_desktop(filename, name, exec_cmd, icon, comment="", categories="Application;", startup_wm="", keywords="", terminal="false", prefer_discrete=False):
+    lines = [
+        "[Desktop Entry]",
+        "Type=Application",
+        f"Name={name}",
+        f"Exec={exec_cmd}",
+        f"Icon={icon or 'application-x-executable'}",
+        f"Terminal={terminal}",
+        f"Categories={categories}",
+    ]
+    if comment:
+        lines.append(f"Comment={comment}")
+    if keywords:
+        lines.append(f"Keywords={keywords}")
+    if startup_wm:
+        lines.append(f"StartupWMClass={startup_wm}")
+    if prefer_discrete:
+        lines.append("PrefersNonDefaultGPU=true")
+        lines.append("X-KDE-RunOnDiscreteGpu=true")
+    path = os.path.join(WOFI_APPS, filename)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def find_system_desktop(candidates):
+    for d in SYS_APP_DIRS:
+        for name in candidates:
+            p = os.path.join(d, name)
+            if os.path.isfile(p):
+                return p
+    return None
+
+
+def find_happ():
+    # 1. Файл .desktop из пакета happ
+    try:
+        r = subprocess.run(["pacman", "-Ql", "happ"], capture_output=True, text=True, timeout=5)
+        if r.returncode == 0:
+            for line in r.stdout.splitlines():
+                parts = line.split(None, 1)
+                if len(parts) == 2 and parts[1].endswith(".desktop") and os.path.isfile(parts[1]):
+                    return ("desktop", parts[1])
+    except Exception:
+        pass
+    # 2. Поиск *happ*.desktop в системных каталогах
+    for d in SYS_APP_DIRS:
+        if not os.path.isdir(d):
+            continue
+        for fn in sorted(os.listdir(d)):
+            if "happ" in fn.lower() and fn.endswith(".desktop"):
+                return ("desktop", os.path.join(d, fn))
+    # 3. Исполняемый файл в PATH
+    for exe in ("happ", "Happ"):
+        p = shutil.which(exe)
+        if p:
+            return ("bin", p)
+    return None
+
+
+def find_sober():
+    # 1. Flatpak (официальный способ распространения Sober)
+    has_flatpak = shutil.which("flatpak") is not None
+    if has_flatpak:
+        for cmd in (["flatpak", "info", "org.vinegarhq.Sober"],):
+            try:
+                r = as_target_user(cmd)
+                if r.returncode == 0:
+                    dp = None
+                    for d in FLATPAK_APP_DIRS:
+                        cand = os.path.join(d, "org.vinegarhq.Sober.desktop")
+                        if os.path.isfile(cand):
+                            dp = cand
+                            break
+                    return ("flatpak", dp)
+            except Exception:
+                pass
+    for d in FLATPAK_APP_DIRS:
+        cand = os.path.join(d, "org.vinegarhq.Sober.desktop")
+        if os.path.isfile(cand) and has_flatpak:
+            return ("flatpak", cand)
+    # 2. Нативный пакет / бинарник (если установлен из AUR или вручную)
+    dp = find_system_desktop(["org.vinegarhq.Sober.desktop", "sober.desktop"])
+    if dp:
+        return ("desktop", dp)
+    p = shutil.which("sober")
+    if p:
+        return ("bin", p)
+    return None
+
+
+def main():
+    cleanup_legacy_hidden()
+    link_xdg_resources()
+    added = []
+    missing = []
+
+    # 1. Prism Launcher (Minecraft -> NVIDIA)
+    prism_bin = shutil.which("prismlauncher")
+    if prism_bin:
+        dp = find_system_desktop(["org.prismlauncher.PrismLauncher.desktop", "prismlauncher.desktop"])
+        meta = parse_desktop(dp)
+        icon = meta.get("icon", "org.prismlauncher.PrismLauncher")
+        write_desktop(
+            "prismlauncher.desktop",
+            "Prism Launcher",
+            "/usr/local/bin/wofi-exec /usr/local/bin/nvidia-run prismlauncher %U",
+            icon,
+            comment="Minecraft (NVIDIA PRIME)",
+            categories="Game;",
+            startup_wm=meta.get("startupwmclass", "org.prismlauncher.PrismLauncher"),
+            keywords="Minecraft;",
+            prefer_discrete=True,
+        )
+        added.append("Prism Launcher (NVIDIA)")
+    else:
+        missing.append("Prism Launcher (prismlauncher не найден)")
+
+    # 2. Sober (Roblox -> NVIDIA)
+    sober = find_sober()
+    if sober:
+        kind, val = sober
+        if kind == "flatpak":
+            meta = parse_desktop(val)
+            icon = resolve_icon_path(meta.get("icon", "org.vinegarhq.Sober"), FLATPAK_ICON_DIRS)
+            # Дублируем NVIDIA-переменные и через override, и через --env для надёжности внутри Flatpak-песочницы
+            try:
+                as_target_user([
+                    "flatpak", "override", "--user",
+                    "--env=__NV_PRIME_RENDER_OFFLOAD=1",
+                    "--env=__GLX_VENDOR_LIBRARY_NAME=nvidia",
+                    "--env=__VK_LAYER_NV_optimus=NVIDIA_only",
+                    "org.vinegarhq.Sober",
+                ])
+            except Exception:
+                pass
+            write_desktop(
+                "sober.desktop",
+                "Sober",
+                ("/usr/local/bin/wofi-exec /usr/local/bin/nvidia-run flatpak run "
+                 "--env=__NV_PRIME_RENDER_OFFLOAD=1 "
+                 "--env=__GLX_VENDOR_LIBRARY_NAME=nvidia "
+                 "--env=__VK_LAYER_NV_optimus=NVIDIA_only "
+                 "org.vinegarhq.Sober"),
+                icon,
+                comment="Roblox (NVIDIA PRIME)",
+                categories="Game;",
+                startup_wm=meta.get("startupwmclass", "org.vinegarhq.Sober"),
+                keywords="Roblox;",
+                prefer_discrete=True,
+            )
+            added.append("Sober (Flatpak, NVIDIA)")
+        elif kind == "desktop":
+            meta = parse_desktop(val)
+            cmd = clean_exec(meta.get("exec", ""))
+            if cmd:
+                write_desktop(
+                    "sober.desktop",
+                    meta.get("name", "Sober"),
+                    f"/usr/local/bin/wofi-exec /usr/local/bin/nvidia-run {cmd}",
+                    meta.get("icon", "sober"),
+                    comment="Roblox (NVIDIA PRIME)",
+                    categories="Game;",
+                    startup_wm=meta.get("startupwmclass", ""),
+                    keywords="Roblox;",
+                    terminal=meta.get("terminal", "false"),
+                    prefer_discrete=True,
+                )
+                added.append("Sober (NVIDIA)")
+            else:
+                missing.append("Sober (пустая команда Exec в .desktop)")
+        else:
+            write_desktop(
+                "sober.desktop",
+                "Sober",
+                f"/usr/local/bin/wofi-exec /usr/local/bin/nvidia-run {shlex.quote(val)}",
+                "sober",
+                comment="Roblox (NVIDIA PRIME)",
+                categories="Game;",
+                keywords="Roblox;",
+                prefer_discrete=True,
+            )
+            added.append("Sober (NVIDIA)")
+    else:
+        missing.append("Sober (не установлен; если используется Flatpak org.vinegarhq.Sober, установи его и запусти sync-wofi-apps)")
+
+    # 3. Steam (NVIDIA)
+    steam_bin = shutil.which("steam")
+    if steam_bin:
+        dp = find_system_desktop(["steam.desktop", "steam-native.desktop"])
+        meta = parse_desktop(dp)
+        write_desktop(
+            "steam.desktop",
+            "Steam",
+            "/usr/local/bin/wofi-exec /usr/local/bin/nvidia-run steam %U",
+            meta.get("icon", "steam"),
+            comment="Steam (NVIDIA PRIME)",
+            categories="Game;",
+            startup_wm=meta.get("startupwmclass", "steam"),
+            prefer_discrete=True,
+        )
+        added.append("Steam (NVIDIA)")
+    else:
+        missing.append("Steam (steam не найден)")
+
+    # 4. Firefox (Intel)
+    ff_bin = shutil.which("firefox")
+    if ff_bin:
+        dp = find_system_desktop(["firefox.desktop"])
+        meta = parse_desktop(dp)
+        write_desktop(
+            "firefox.desktop",
+            "Firefox",
+            "/usr/local/bin/wofi-exec firefox %u",
+            meta.get("icon", "firefox"),
+            comment="Web Browser (Intel)",
+            categories="Network;WebBrowser;",
+            startup_wm=meta.get("startupwmclass", "firefox"),
+        )
+        added.append("Firefox (Intel)")
+    else:
+        missing.append("Firefox (firefox не найден)")
+
+    # 5. HAPP (Intel)
+    happ = find_happ()
+    if happ:
+        kind, val = happ
+        if kind == "desktop":
+            meta = parse_desktop(val)
+            cmd = clean_exec(meta.get("exec", ""))
+            if cmd:
+                write_desktop(
+                    "happ.desktop",
+                    meta.get("name", "HAPP"),
+                    f"/usr/local/bin/wofi-exec {cmd}",
+                    meta.get("icon", "happ"),
+                    comment=meta.get("comment", "HAPP"),
+                    categories=meta.get("categories", "Network;"),
+                    startup_wm=meta.get("startupwmclass", ""),
+                    terminal=meta.get("terminal", "false"),
+                )
+                added.append("HAPP (Intel)")
+            else:
+                missing.append("HAPP (пустая команда Exec в .desktop)")
+        else:
+            write_desktop(
+                "happ.desktop",
+                "HAPP",
+                f"/usr/local/bin/wofi-exec {shlex.quote(val)}",
+                "happ",
+                categories="Network;",
+            )
+            added.append("HAPP (Intel)")
+    else:
+        missing.append("HAPP (не установлен; проверь установку пакета happ)")
+
+    if os.geteuid() == 0:
+        for root, dirs, files in os.walk(WOFI_XDG):
+            os.chown(root, UID, GID)
+            for fn in files:
+                p = os.path.join(root, fn)
+                if not os.path.islink(p):
+                    os.chown(p, UID, GID)
+
+    try:
+        os.remove(CACHE_FILE)
+    except OSError:
+        pass
+
+    print("Wofi меню (только разрешённые приложения):", ", ".join(added) if added else "нет")
+    if missing:
+        print("Wofi пропущено (не установлено / требует уточнения):")
+        for m in missing:
+            print("  -", m)
+
+
+if __name__ == "__main__":
+    main()
+EOF_WOFI
+chmod 755 /usr/local/bin/sync-wofi-apps
 
 # ---------- файловый менеджер Files ----------
 cat > /usr/local/bin/files <<'EOF'
@@ -1290,7 +1929,7 @@ class FilesWindow(Gtk.Window):
         def work():
             r = subprocess.run(["udisksctl", "unmount", "-b", d["path"]], capture_output=True, text=True)
             if r.returncode == 0:
-                GLib.idle_add(self.say, "Отключено: " + (d["label"] or d["title"]), False)
+                GLib.idle_add(self.say, "Отключено: " + d["label"], False)
                 if self.cwd and d["mp"] and self.cwd.startswith(d["mp"]):
                     GLib.idle_add(self.load, HOME)
                 GLib.idle_add(self.refresh_devices)
@@ -4880,20 +5519,16 @@ chmod 755 /usr/local/bin/performance-status
 cat > /usr/local/bin/happ-vpn <<'EOF_HAPP'
 #!/usr/bin/env python3
 # happ-vpn - включить/выключить VPN в Happ из waybar, ничего не открывая.
-# Нажимает пункт "Подключить/Отключить" в меню значка Happ в трее (DBus),
-# учитывает реальное состояние сети (TUN / системный прокси) и восстанавливает зависший трей.
+# Нажимает пункт "Подключить/Отключить" в меню значка Happ в трее (DBus).
 #   happ-vpn toggle      - переключить
 #   happ-vpn icon        - путь к иконке для waybar (вкл/выкл)
 #   happ-vpn label-line  - JSON для плавной надписи вкл/выкл
-#   happ-vpn debug       - показать, что скрипт видит в меню Happ и сети
+#   happ-vpn debug       - показать, что скрипт видит в меню Happ
 import fcntl
-import glob
 import json
 import os
 import re
-import shlex
 import shutil
-import signal as py_signal
 import subprocess
 import sys
 import time
@@ -4903,57 +5538,19 @@ K = float(os.environ.get("HAPP_VPN_TIME_SCALE", "1"))
 CFG = os.path.expanduser("~/.config/waybar")
 CACHE = RUN + "/happ-vpn.item"
 LABEL_FILE = RUN + "/happ-vpn.label"
-STATE_FILE = RUN + "/happ-vpn.state"
 WATCHER = "org.kde.StatusNotifierWatcher"
 SNI = "org.kde.StatusNotifierItem"
 DM = "com.canonical.dbusmenu"
 ME = os.environ.get("HAPP_VPN_SELF", "/usr/local/bin/happ-vpn")
 
-# Строго разделяем статусные строки ("Disconnected"/"Отключено") и кнопки действия ("Disconnect"/"Отключить")
-STATUS_OFF = re.compile(r"^\s*(?:disconnected|not\s+connected|offline|отключен[оа]?|отключ[её]н|не\s+подключен[оа]?|выключен[оа]?)\s*$", re.I)
-STATUS_ON = re.compile(r"^\s*(?:connected|online|подключен[оа]?|подключ[её]н|включен[оа]?)\s*$", re.I)
-DISC_ACT = re.compile(r"(?:\bdisconnect\b(?!ed)|\bturn\s*off\b|\bdisable\b|\bstop\b|\bотключить\b|\bвыключить\b|\bостановить\b)", re.I)
-CONN_ACT = re.compile(r"(?:\bconnect\b(?!ed)|\bturn\s*on\b|\benable\b|\bstart\b|\bподключить\b|\bвключить\b|\bзапустить\b)", re.I)
-VPN_WORD = re.compile(r"(?:\bvpn\b|\bproxy\b|\btunnel\b|туннел|прокси|подключ|включ)", re.I)
-SKIP = re.compile(r"(?:\bstartup\b|\bautostart\b|auto[- ]?connect|автозап|автозагр|автоподкл|\bsettings\b|настрой|\bquit\b|\bexit\b|выход|\bwindow\b|окно|\bshow\b|\bhide\b|показать|скрыть|\brouting\b|маршрут)", re.I)
+# пункт "отключить" есть в меню -> сейчас подключено; пункт "подключить" -> отключено
+DISC = re.compile(r"disconnect|отключ|выключ|turn\s*off|stop|остановит", re.I)
+CONN = re.compile(r"connect|подключ|включ|turn\s*on|start|запуст", re.I)
+SKIP = re.compile(r"startup|autostart|автозап|автозагр|auto|авто|settings|настрой|quit|exit|выход|window|окно", re.I)
 
 
 def nap(sec):
     time.sleep(sec * K)
-
-
-def atomic_write(path, text):
-    tmp = "%s.%d.tmp" % (path, os.getpid())
-    try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(text)
-        os.replace(tmp, path)
-    except OSError:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-
-
-def invalidate_cache():
-    try:
-        os.remove(CACHE)
-    except OSError:
-        pass
-
-
-def read_state():
-    try:
-        with open(STATE_FILE, encoding="utf-8") as f:
-            v = f.read().strip()
-        return v if v in ("on", "off") else None
-    except OSError:
-        return None
-
-
-def write_state(st):
-    if st in ("on", "off"):
-        atomic_write(STATE_FILE, st)
 
 
 def run(*args, timeout=4):
@@ -5019,8 +5616,7 @@ def is_happ(svc, path):
         pid = pid[0] if isinstance(pid, list) else pid
         try:
             with open("/proc/%s/cmdline" % pid, "rb") as f:
-                cmd = f.read().lower()
-            return b"happ" in cmd and b"happ-vpn" not in cmd
+                return b"happ" in f.read().lower()
         except OSError:
             pass
     return False
@@ -5031,335 +5627,102 @@ def menu_path(svc, path):
     return unwrap(d) if ok and d else None
 
 
-def sni_info(svc, path):
-    info = {}
-    for prop in ("IconName", "OverlayIconName", "Title", "Status", "ToolTip"):
-        ok, d = run("get-property", svc, path, SNI, prop, timeout=2)
-        if ok and d:
-            info[prop] = unwrap(d)
-    return info
-
-
-def collect_nodes(node, out):
-    for ch in unwrap(node[2]):
-        n = find_node(ch)
-        if not n:
-            continue
-        props = {k: unwrap(v) for k, v in unwrap(n[1]).items()}
-        children = unwrap(n[2])
-        lbl = re.sub(r"[_&]", "", str(props.get("label", ""))).strip()
-        ts = props.get("toggle-state", -1)
-        try:
-            ts = int(ts)
-        except (TypeError, ValueError):
-            ts = -1
-        out.append({
-            "id": unwrap(n[0]),
-            "label": lbl,
-            "enabled": props.get("enabled", True) is not False,
-            "visible": props.get("visible", True) is not False,
-            "sep": props.get("type") == "separator",
-            "toggle_type": str(props.get("toggle-type", "") or ""),
-            "toggle_state": ts,
-            "sub": bool(children),
-        })
-        if children:
-            collect_nodes(n, out)
-
-
-def layout(svc, menu, refresh=False):
-    if refresh:
-        ok, upd = run("call", svc, menu, DM, "AboutToShow", "i", "0")
-        need_upd = False
-        if ok and upd:
-            u = unwrap(upd)
-            if isinstance(u, list) and u:
-                need_upd = bool(unwrap(u[0]))
-            elif isinstance(u, bool):
-                need_upd = u
-        if need_upd:
-            nap(0.08)
-    ok, d = run("call", svc, menu, DM, "GetLayout", "iias", "0", "-1", "0")
-    if not ok or not d:
-        ok, d = run("call", svc, menu, DM, "GetLayout", "iias", "0", "10", "0")
+def layout(svc, menu):
+    run("call", svc, menu, DM, "AboutToShow", "i", "0")
+    ok, d = run("call", svc, menu, DM, "GetLayout", "iias", "0", "10", "0")
     if not ok or not d:
         return None
     node = find_node(d.get("data") if isinstance(d, dict) else d)
     if not node:
         return None
     out = []
-    collect_nodes(node, out)
-    # Qt QDBusMenu иногда отдаёт пустое меню до первого AboutToShow(0)
-    if not out and not refresh:
-        return layout(svc, menu, refresh=True)
+    for ch in unwrap(node[2]):
+        n = find_node(ch)
+        if not n:
+            continue
+        props = {k: unwrap(v) for k, v in unwrap(n[1]).items()}
+        out.append({
+            "id": unwrap(n[0]),
+            "label": re.sub(r"[_&]", "", str(props.get("label", ""))),
+            "enabled": props.get("enabled", True) is not False,
+            "visible": props.get("visible", True) is not False,
+            "sep": props.get("type") == "separator",
+            "sub": bool(unwrap(n[2])),
+        })
     return out
 
 
-def get_menu(refresh=False):
-    """(svc, menu, entries, path) для Happ в трее или None, если Happ не найден."""
+def get_menu():
+    """(svc, menu, entries) для Happ в трее или None, если Happ не запущен."""
     try:
-        with open(CACHE, encoding="utf-8") as f:
-            cached = json.load(f)
-        if isinstance(cached, list) and len(cached) >= 2:
-            svc, menu = cached[0], cached[1]
-            path = cached[2] if len(cached) >= 3 else "/StatusNotifierItem"
-            ent = layout(svc, menu, refresh=refresh)
-            if ent:
-                return svc, menu, ent, path
+        with open(CACHE) as f:
+            svc, menu = json.load(f)
+        ent = layout(svc, menu)
+        if ent is not None:
+            return svc, menu, ent
     except (OSError, ValueError):
         pass
-    invalidate_cache()
     for svc, path in tray_items():
         if not is_happ(svc, path):
             continue
         menu = menu_path(svc, path)
-        ent = layout(svc, menu, refresh=refresh) if menu else None
-        if ent:
-            atomic_write(CACHE, json.dumps([svc, menu, path]))
-            return svc, menu, ent, path
+        ent = layout(svc, menu) if menu else None
+        if ent is not None:
+            try:
+                with open(CACHE, "w") as f:
+                    json.dump([svc, menu], f)
+            except OSError:
+                pass
+            return svc, menu, ent
     return None
 
 
-def happ_pids():
-    """PID пользовательского GUI-процесса Happ (без happd и happ-vpn)."""
-    uid = os.getuid()
-    pids = []
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit():
-            continue
-        pid = int(entry)
-        if pid == os.getpid():
-            continue
-        try:
-            st = os.stat("/proc/%d" % pid)
-            if st.st_uid != uid:
-                continue
-            with open("/proc/%d/cmdline" % pid, "rb") as f:
-                raw = f.read()
-            if not raw:
-                continue
-            args = [a.decode("utf-8", "ignore") for a in raw.split(b"\0") if a]
-            if not args:
-                continue
-            exe = os.path.basename(args[0]).lower()
-            exe_path = args[0].lower()
-            full = " ".join(args).lower()
-            if "happ-vpn" in full or exe in ("happd", "pgrep", "pkill", "sh", "bash", "dash"):
-                continue
-            if exe.startswith("happ") or "/happ/" in exe_path or "/happ-desktop" in exe_path:
-                pids.append(pid)
-        except OSError:
-            continue
-    return pids
-
-
-def happ_running():
-    pids = happ_pids()
-    if not pids:
-        return ""
-    lines = []
-    for p in pids:
-        try:
-            with open("/proc/%d/cmdline" % p, "rb") as f:
-                cmd = f.read().replace(b"\0", b" ").decode("utf-8", "ignore").strip()
-            lines.append("%d %s" % (p, cmd))
-        except OSError:
-            lines.append(str(p))
-    return "\n".join(lines)
-
-
-def kill_happ():
-    pids = happ_pids()
-    if not pids:
-        return
-    for p in pids:
-        try:
-            os.kill(p, py_signal.SIGTERM)
-        except OSError:
-            pass
-    for _ in range(30):
-        if not happ_pids():
-            break
-        nap(0.1)
-    for p in happ_pids():
-        try:
-            os.kill(p, py_signal.SIGKILL)
-        except OSError:
-            pass
-    invalidate_cache()
-
-
-def system_vpn_active():
-    """Проверяет реальное состояние VPN на уровне ОС (TUN-интерфейс или системный прокси)."""
-    ignore_if = ("lo", "docker", "veth", "br-", "virbr", "tailscale", "wg")
-    for path in glob.glob("/sys/class/net/*"):
-        iface = os.path.basename(path)
-        low = iface.lower()
-        if low.startswith(ignore_if):
-            continue
-        is_tun = os.path.exists(os.path.join(path, "tun_flags")) or low.startswith("happ")
-        if not is_tun:
-            continue
-        try:
-            with open(os.path.join(path, "flags"), encoding="utf-8") as f:
-                flags = int(f.read().strip(), 16)
-            oper = ""
-            op_path = os.path.join(path, "operstate")
-            if os.path.exists(op_path):
-                with open(op_path, encoding="utf-8") as f:
-                    oper = f.read().strip().lower()
-            if (flags & 0x1) and ((flags & 0x40) or oper != "down"):
-                return True, "tun:%s" % iface
-        except (OSError, ValueError):
-            continue
-
-    if happ_pids() and shutil.which("gsettings"):
-        try:
-            r = subprocess.run(["gsettings", "get", "org.gnome.system.proxy", "mode"],
-                               capture_output=True, text=True, timeout=1.5)
-            if r.returncode == 0 and r.stdout.strip().strip("'\"") == "manual":
-                return True, "gnome-proxy:manual"
-        except Exception:
-            pass
-    return False, "none"
-
-
-def sni_text(sni):
-    parts = []
-    if not sni:
-        return ""
-    for k in ("Title", "IconName", "OverlayIconName", "Status"):
-        v = sni.get(k)
-        if isinstance(v, str) and v:
-            parts.append(v)
-    tt = sni.get("ToolTip")
-    if isinstance(tt, list):
-        for item in tt:
-            u = unwrap(item)
-            if isinstance(u, str) and u:
-                parts.append(u)
-    elif isinstance(tt, str) and tt:
-        parts.append(tt)
-    return " ".join(parts)
-
-
-def classify(entries, sni=None):
-    vis = [e for e in entries if e["visible"] and not e["sep"] and not SKIP.search(e["label"])]
-    act = [e for e in vis if e["enabled"] and not e["sub"]]
-
-    # 1. Прямая кнопка действия в меню
-    for e in act:
-        if DISC_ACT.search(e["label"]) and not STATUS_OFF.match(e["label"]):
+def classify(entries):
+    cand = [e for e in entries
+            if e["visible"] and e["enabled"] and not e["sep"] and not e["sub"] and not SKIP.search(e["label"])]
+    for e in cand:
+        if DISC.search(e["label"]):
             return "on", e
-    for e in act:
-        if CONN_ACT.search(e["label"]) and not STATUS_ON.match(e["label"]):
+    for e in cand:
+        if CONN.search(e["label"]):
             return "off", e
-
-    # 2. Переключатель с галочкой/радио (toggle-type / toggle-state)
-    for e in act:
-        if e.get("toggle_type") in ("checkmark", "radio") and e.get("toggle_state") in (0, 1):
-            if VPN_WORD.search(e["label"]) or not e["label"]:
-                return ("on" if e["toggle_state"] == 1 else "off"), e
-
-    # 3. Явный статус в неактивной строке меню или SNI ToolTip + кнопка-переключатель
-    hint_state = None
-    for e in vis:
-        if STATUS_OFF.match(e["label"]):
-            hint_state = "off"
-            break
-        if STATUS_ON.match(e["label"]):
-            hint_state = "on"
-            break
-    if hint_state is None and sni:
-        txt = sni_text(sni)
-        if re.search(r"\bdisconnected\b|отключен[оа]?|не\s+подключен", txt, re.I):
-            hint_state = "off"
-        elif re.search(r"\bconnected\b|подключен[оа]?", txt, re.I):
-            hint_state = "on"
-
-    fallback = next((e for e in act if VPN_WORD.search(e["label"])), None)
-    return hint_state, fallback
+    return None, None
 
 
-def current(refresh=False):
-    """(состояние 'on'/'off', пункт меню для клика, данные меню, sys_on)."""
-    sys_on, _ = system_vpn_active()
-    running = bool(happ_pids())
-    if not running and not sys_on:
-        return "off", None, None, False
-    m = get_menu(refresh=refresh)
+def current():
+    """(состояние 'on'/'off', пункт меню для клика, данные меню)."""
+    m = get_menu()
     if not m:
-        return ("on" if sys_on else "off"), None, None, sys_on
-    svc, menu, ent, path = m
-    sni = sni_info(svc, path) if path else None
-    menu_st, entry = classify(ent, sni)
-    if sys_on:
-        st = "on"
-    elif menu_st == "off":
-        st = "off"
-    elif menu_st == "on":
-        txt = sni_text(sni)
-        if txt and re.search(r"\bdisconnected\b|отключен[оа]?|не\s+подключен", txt, re.I):
-            st = "off"
-        else:
-            st = "on"
-    else:
-        st = "off"
-    return st, entry, m, sys_on
+        return "off", None, None
+    st, entry = classify(m[2])
+    return (st or "off"), entry, m
 
 
 def signal(n):
     subprocess.run(["pkill", "-RTMIN+%d" % n, "-x", "waybar"], stderr=subprocess.DEVNULL)
 
 
+def happ_running():
+    r = subprocess.run(["pgrep", "-a", "-i", "-x", "happ"], capture_output=True, text=True)
+    return r.stdout.strip()
+
+
 def launch():
-    exe = shutil.which("happ") or shutil.which("happ-desktop") or shutil.which("Happ")
+    exe = shutil.which("happ")
     if not exe:
-        candidates = (
-            glob.glob(os.path.expanduser("~/.local/share/applications/*[Hh]app*.desktop"))
-            + glob.glob("/usr/share/applications/*[Hh]app*.desktop")
-        )
-        for desk in candidates:
-            try:
-                with open(desk, encoding="utf-8") as f:
-                    for line in f:
-                        if line.startswith("Exec="):
-                            exe = re.sub(r"\s+%[a-zA-Z]", "", line[5:]).strip()
-                            break
-            except OSError:
-                pass
-            if exe:
-                break
-    if not exe:
-        for p in ("/opt/happ/Happ", "/opt/Happ/Happ", "/opt/happ-desktop/happ-desktop"):
-            if os.path.isfile(p) and os.access(p, os.X_OK):
-                exe = p
-                break
-    if exe:
         try:
-            argv = shlex.split(exe)
-            subprocess.Popen(argv, start_new_session=True,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except Exception:
-            subprocess.Popen(exe, shell=True, start_new_session=True,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            with open("/usr/share/applications/happ.desktop") as f:
+                for line in f:
+                    if line.startswith("Exec="):
+                        exe = re.sub(r"\s%[a-zA-Z]", "", line[5:]).strip()
+                        break
+        except OSError:
+            pass
+    if exe:
+        subprocess.Popen(exe, shell=True, start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return True
     return False
-
-
-def click_entry(svc, menu, entry):
-    run("call", svc, menu, DM, "AboutToShow", "i", "0")
-    run("call", svc, menu, DM, "Event", "isvu", str(entry["id"]), "clicked", "s", "",
-        str(int(time.time()) & 0xFFFFFFFF))
-
-
-def wait_for_menu(timeout_steps=40):
-    for _ in range(timeout_steps):
-        nap(0.5)
-        st, entry, m, sys_on = current(refresh=True)
-        if m is not None and entry is not None:
-            return st, entry, m, sys_on
-    return "off", None, None, False
 
 
 def toggle():
@@ -5368,72 +5731,33 @@ def toggle():
         fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         return  # предыдущее переключение ещё идёт - клик игнорируем
-
-    st, entry, m, sys_on = current(refresh=True)
-    if m is None or entry is None:
-        if not happ_pids():
-            if not launch():
-                print("happ-vpn: Happ не найден", file=sys.stderr)
-                return
-            st, entry, m, sys_on = wait_for_menu(40)
-            nap(1)
-            st, entry, m, sys_on = current(refresh=True)
-        else:
-            # Happ запущен, но меню в трее пропало или зависло (часто после выключения из самого окна)
-            invalidate_cache()
+    st, entry, m = current()
+    if m is None:
+        if happ_running():
+            # Happ уже запущен, но его меню в трее не видно - второй раз не запускаем
+            print("happ-vpn: Happ запущен, но его значка/меню в трее нет. Запусти: happ-vpn debug", file=sys.stderr)
+            return
+        if not launch():
+            print("happ-vpn: Happ не найден", file=sys.stderr)
+            return
+        for _ in range(40):
             nap(0.5)
-            st, entry, m, sys_on = current(refresh=True)
-            if (m is None or entry is None) and not sys_on:
-                kill_happ()
-                if not launch():
-                    print("happ-vpn: не удалось перезапустить Happ", file=sys.stderr)
-                    return
-                st, entry, m, sys_on = wait_for_menu(40)
-                nap(1)
-                st, entry, m, sys_on = current(refresh=True)
-
-    if entry is None or m is None:
+            if get_menu():
+                break
+        nap(2)
+        st, entry, m = current()
+    if entry is None:
         print("happ-vpn: в меню Happ нет пункта подключения. Запусти: happ-vpn debug", file=sys.stderr)
         return
-
     want = "off" if st == "on" else "on"
-    was_sys_on = sys_on
-    click_entry(m[0], m[1], entry)
-
+    run("call", m[0], m[1], DM, "Event", "isvu", str(entry["id"]), "clicked", "s", "", str(int(time.time()) & 0xFFFFFFFF))
     reached = False
-    restarted = False
-    retried_stale = False
-    for i in range(24):
-        nap(0.5)
-        st2, entry2, m2, sys2 = current(refresh=True)
+    for _ in range(12):
+        nap(1)
         signal(9)
-        # Если до клика VPN уже был выключен, но Qt-меню держало старую надпись "Disconnect",
-        # то после первого клика меню просыпается и показывает "Connect" — сразу жмём "Connect".
-        if (not retried_stale and want == "off" and not was_sys_on and not sys2
-                and st2 == "off" and entry2 is not None and m2 is not None):
-            retried_stale = True
-            want = "on"
-            click_entry(m2[0], m2[1], entry2)
-            continue
-        if st2 == want:
+        if current()[0] == want:
             reached = True
-            st = st2
             break
-        # Если хотели включить, но через 4 секунды зависший трей никак не отреагировал — перезапускаем GUI Happ.
-        if not restarted and i >= 7 and want == "on" and not sys2:
-            restarted = True
-            kill_happ()
-            if launch():
-                st3, entry3, m3, _ = wait_for_menu(30)
-                if entry3 is not None and m3 is not None:
-                    if st3 == "on":
-                        reached = True
-                        st = "on"
-                        break
-                    click_entry(m3[0], m3[1], entry3)
-
-    final_st = want if reached else current(refresh=False)[0]
-    write_state(final_st)
     signal(9)
     if reached:
         subprocess.Popen([ME, "label", want], start_new_session=True,
@@ -5441,7 +5765,8 @@ def toggle():
 
 
 def put_label(text, cls):
-    atomic_write(LABEL_FILE, json.dumps({"text": text, "class": cls}, ensure_ascii=False))
+    with open(LABEL_FILE, "w") as f:
+        json.dump({"text": text, "class": cls}, f, ensure_ascii=False)
     signal(8)
 
 
@@ -5462,30 +5787,14 @@ def label(state):
 
 def label_line():
     try:
-        with open(LABEL_FILE, encoding="utf-8") as f:
+        with open(LABEL_FILE) as f:
             print(f.read())
     except OSError:
         print('{"text": ""}')
 
 
-def toggle_busy():
-    try:
-        lk = open(RUN + "/happ-vpn-toggle.lock", "a+")
-        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        fcntl.flock(lk, fcntl.LOCK_UN)
-        lk.close()
-        return False
-    except OSError:
-        return True
-
-
 def icon():
-    st = current(refresh=False)[0]
-    prev = read_state()
-    write_state(st)
-    if prev in ("on", "off") and prev != st and not toggle_busy():
-        subprocess.Popen([ME, "label", st], start_new_session=True,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    st = current()[0]
     path = "%s/happ-%s.png" % (CFG, "on" if st == "on" else "off")
     if os.path.exists(path):
         print(path)
@@ -5494,8 +5803,6 @@ def icon():
 
 def debug():
     print("процесс Happ:", happ_running() or "не запущен")
-    sys_on, sys_reason = system_vpn_active()
-    print("состояние сети (OS):", "активен (%s)" % sys_reason if sys_on else "выключен")
     ok, _ = run("get-property", WATCHER, "/StatusNotifierWatcher", WATCHER, "IsStatusNotifierHostRegistered")
     print("StatusNotifierWatcher (waybar tray):", "есть" if ok else "НЕТ")
     items = tray_items()
@@ -5503,21 +5810,22 @@ def debug():
     for svc, path in items:
         print("--- значок", svc, path)
         print("  похож на Happ:", is_happ(svc, path))
-        for prop in ("Id", "Title", "Menu", "ItemIsMenu", "IconName", "Status", "ToolTip"):
+        for prop in ("Id", "Title", "Menu", "ItemIsMenu"):
             ok, d = run("get-property", svc, path, SNI, prop)
             print("  %s: %s" % (prop, json.dumps(d, ensure_ascii=False) if ok else "ошибка/нет свойства"))
         menu = menu_path(svc, path)
         if menu:
-            ok, d = run("call", svc, menu, DM, "GetLayout", "iias", "0", "-1", "0")
+            ok, d = run("call", svc, menu, DM, "GetLayout", "iias", "0", "10", "0")
             raw = json.dumps(d, ensure_ascii=False) if ok else "ошибка вызова GetLayout"
             print("  GetLayout:", raw[:1500])
-            ent = layout(svc, menu, refresh=True)
-            print("  разобрано пунктов:", None if ent is None else [(e["id"], e["label"], e["toggle_state"]) for e in ent])
-    st, entry, m, _ = current(refresh=True)
+            ent = layout(svc, menu)
+            print("  разобрано пунктов:", None if ent is None else [(e["id"], e["label"]) for e in ent])
+    m = get_menu()
     if m:
+        st, entry = classify(m[2])
         print("Happ найден. состояние:", st, "| кликаю по:", entry and entry["label"])
     else:
-        print("Happ в трее не найден. итоговое состояние:", st)
+        print("Happ в трее не найден")
 
 
 if __name__ == "__main__":
@@ -5525,9 +5833,6 @@ if __name__ == "__main__":
     if cmd == "toggle":
         toggle()
     elif cmd == "label":
-        if len(sys.argv) < 3 or sys.argv[2] not in ("on", "off"):
-            print("Использование: happ-vpn label on|off", file=sys.stderr)
-            sys.exit(2)
         label(sys.argv[2])
     elif cmd == "label-line":
         label_line()
@@ -5557,7 +5862,7 @@ local mod = "SUPER"
 hl.monitor({ output = "", mode = "preferred", position = "auto", scale = "auto" })
 
 hl.on("hyprland.start", function()
-  hl.exec_cmd("dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_DATA_DIRS")
+  hl.exec_cmd("dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP")
   hl.exec_cmd("sh ~/.config/hypr/wallpaper.sh")
   hl.exec_cmd("waybar")
   hl.exec_cmd("lxqt-policykit-agent")
@@ -5778,7 +6083,7 @@ w "$H/.config/waybar/config.jsonc" <<'EOF'
   },
   "image#happ": {
     "exec": "/usr/local/bin/happ-vpn icon",
-    "interval": 2,
+    "interval": 4,
     "size": 14,
     "signal": 9,
     "on-click": "/usr/local/bin/happ-vpn toggle"
@@ -5991,15 +6296,25 @@ text/html=firefox.desktop
 EOF
 
 # ---------- bash ----------
+if [ -f "$H/.bashrc" ] && [ ! -f "$H/.bashrc.bak" ]; then cp -p "$H/.bashrc" "$H/.bashrc.bak"; fi
 grep -qF '38;5;150m' "$H/.bashrc" 2>/dev/null || cat >> "$H/.bashrc" <<'EOF'
 PS1='\[\e[38;5;150m\]\u \[\e[38;5;107m\]\w \[\e[0m\]\$ '
 EOF
-grep -qF '.local/bin' "$H/.bashrc" 2>/dev/null || cat >> "$H/.bashrc" <<'EOF'
-[ -d "$HOME/.local/bin" ] && case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) PATH="$HOME/.local/bin:$PATH" ;; esac
+# Intel UHD Graphics для Hyprland/Wayland + автозапуск Hyprland на TTY1
+if [ -f "$H/.bash_profile" ] && [ ! -f "$H/.bash_profile.bak" ]; then cp -p "$H/.bash_profile" "$H/.bash_profile.bak"; fi
+[ -f "$H/.bash_profile" ] || echo '[ -f ~/.bashrc ] && . ~/.bashrc' > "$H/.bash_profile"
+if ! grep -qF '# intel-optimus-env' "$H/.bash_profile"; then
+  cat >> "$H/.bash_profile" <<'EOF'
+# intel-optimus-env
+if [ -z "${AQ_DRM_DEVICES:-}" ] && [ -x /usr/local/bin/detect-intel-drm ]; then
+  _intel_drm="$(/usr/local/bin/detect-intel-drm || true)"
+  [ -n "$_intel_drm" ] && export AQ_DRM_DEVICES="$_intel_drm"
+  unset _intel_drm
+fi
+export LIBVA_DRIVER_NAME=iHD
 EOF
-# автозапуск Hyprland на TTY1
+fi
 if ! grep -qsi 'hyprland' "$H/.bash_profile"; then
-  [ -f "$H/.bash_profile" ] || echo '[ -f ~/.bashrc ] && . ~/.bashrc' > "$H/.bash_profile"
   cat >> "$H/.bash_profile" <<'EOF'
 if [ -z "${WAYLAND_DISPLAY:-}" ] && [ "${XDG_VTNR:-}" = 1 ]; then
   start-hyprland || exec bash
@@ -6050,17 +6365,13 @@ aur_install() {
   echo "!! $title: не нашёл в AUR ни один из пакетов: $*. Найди точное имя на https://aur.archlinux.org и впиши в скрипт."
   return 1
 }
-# убрать старые AppImage-установки и прежнюю установку Limusic
+# убрать старые AppImage-установки (то, что раньше ставил install_appimage), чтобы не было двух копий
 for b in onlyoffice limusic photocraft; do
   if [ -d "/opt/$b/squashfs-root" ] || [ -f "/opt/$b/app.AppImage" ]; then rm -rf "/opt/$b"; fi
   if [ -f "/usr/local/bin/$b" ] && grep -qE 'AppRun|app\.AppImage' "/usr/local/bin/$b" 2>/dev/null; then rm -f "/usr/local/bin/$b"; fi
   if [ -f "/usr/share/applications/$b.desktop" ] && ! pacman -Qo "/usr/share/applications/$b.desktop" >/dev/null 2>&1; then rm -f "/usr/share/applications/$b.desktop"; fi
   if [ -f "/usr/share/icons/hicolor/256x256/apps/$b.png" ] && ! pacman -Qo "/usr/share/icons/hicolor/256x256/apps/$b.png" >/dev/null 2>&1; then rm -f "/usr/share/icons/hicolor/256x256/apps/$b.png"; fi
 done
-for lp in limusic limusic-bin; do
-  if pacman -Q "$lp" >/dev/null 2>&1; then pacman -Rns --noconfirm "$lp" || true; fi
-done
-rm -f /usr/local/bin/limusic
 
 # fetch URL ФАЙЛ [sums] - скачать; с "sums" сверить SHA256 по SHA256SUMS.txt из того же релиза
 fetch() {
@@ -6074,88 +6385,41 @@ fetch() {
 # gh_asset РЕПО РЕГУЛЯРКА [?per_page=30] - ссылка на файл из последнего релиза на GitHub
 gh_asset() {
   curl -fsSL "https://api.github.com/repos/$1/releases${3:-/latest}" 2>/dev/null \
-    | grep -o 'https://[^"]*' | grep -iE "$2" | head -n1 || true
+    | grep -o 'https://[^"]*' | grep -E "$2" | head -n1 || true
 }
 # install_pkg ССЫЛКА ИМЯ [sums] - готовый .pkg.tar.zst
 install_pkg() {
-  local f="/tmp/$2.pkg.tar.zst" rc=0
+  local f="/tmp/$2.pkg.tar.zst"
   if ! fetch "$1" "$f" "${3:-}"; then
     echo "!! $2 не скачался ($1)."
     echo "!! Скачай .pkg.tar.zst вручную и открой его двойным щелчком в Files (Super+E)."
-    return 1
+    return 0
   fi
-  pacman -U --noconfirm "$f" || { echo "!! $2 не установился (скрипт продолжает работу)"; rc=1; }
+  pacman -U --noconfirm "$f" || echo "!! $2 не установился (скрипт продолжает работу)"
   rm -f "$f"
-  return "$rc"
-}
-set_mime() { # ФАЙЛ.desktop тип...
-  local app="$1" t; shift
-  [ -f "$H/.config/mimeapps.list" ] || return 0
-  for t in "$@"; do
-    sed -i "\|^$t=|d" "$H/.config/mimeapps.list"
-    sed -i "/^\[Default Applications\]/a $t=$app" "$H/.config/mimeapps.list"
-  done
 }
 install_photocraft() {
   local u
   u="$(gh_asset storytold/photocraft 'x86_64.*\.pkg\.tar\.zst$')"
-  if [ -n "$u" ] && install_pkg "$u" photocraft sums; then return 0; fi
+  if [ -n "$u" ]; then install_pkg "$u" photocraft sums; return 0; fi
   aur_install PhotoCraft photocraft-bin photocraft && return 0
   echo "!! PhotoCraft: не нашёл сборку. Скачай .pkg.tar.zst (Linux x86_64) со страницы"
   echo "!! https://github.com/storytold/photocraft/releases и открой его в Files (Super+E)"
   return 0
 }
-install_ytm_rs() {
-  echo "=== ytm-rs ==="
-  local u
-  u="$(gh_asset grapedjuice/ytm-rs 'x86_64.*\.pkg\.tar\.zst$')"
-  if [ -n "$u" ] && install_pkg "$u" ytm-rs; then
-    return 0
-  fi
-  aur_install ytm-rs ytm-rs-bin ytm-rs && return 0
-  echo "=== ytm-rs (официальный установщик) ==="
-  if as_user sh -c 'curl -fsSL https://raw.githubusercontent.com/grapedjuice/ytm-rs/main/linux/install.sh | sh'; then
-    if [ -x "$H/.local/bin/ytm-rs" ] && [ ! -e /usr/local/bin/ytm-rs ]; then
-      ln -sf "$H/.local/bin/ytm-rs" /usr/local/bin/ytm-rs
-    fi
-    return 0
-  fi
-  echo "!! ytm-rs не установился (скрипт продолжает работу)"
-  return 0
-}
-install_sober() {
-  echo "=== Sober (Roblox) ==="
-  if ! command -v flatpak >/dev/null 2>&1; then
-    echo "!! Sober: flatpak не установлен"
-    return 0
-  fi
-  flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo \
-    || { echo "!! Sober: не удалось добавить репозиторий Flathub"; return 0; }
-  flatpak install -y --noninteractive flathub org.vinegarhq.Sober \
-    || { echo "!! Sober не установился (скрипт продолжает работу)"; return 0; }
-  if [ -f /var/lib/flatpak/exports/share/applications/org.vinegarhq.Sober.desktop ]; then
-    set_mime org.vinegarhq.Sober.desktop x-scheme-handler/roblox x-scheme-handler/roblox-player
-    as_user xdg-mime default org.vinegarhq.Sober.desktop x-scheme-handler/roblox 2>/dev/null || true
-    as_user xdg-mime default org.vinegarhq.Sober.desktop x-scheme-handler/roblox-player 2>/dev/null || true
+install_limusic() {
+  local real
+  aur_install Limusic limusic-bin limusic || return 0
+  # раньше AppImage запускался с этой переменной (иначе WebKit может давать чёрное окно) - сохраняем это
+  real="$(command -v limusic || true)"
+  if [ -n "$real" ] && [ "$real" != /usr/local/bin/limusic ]; then
+    printf '#!/bin/sh\nexport WEBKIT_DISABLE_DMABUF_RENDERER=1\nexec %s "$@"\n' "$real" > /usr/local/bin/limusic
+    chmod 755 /usr/local/bin/limusic
   fi
 }
-
-install_pkg https://github.com/Happ-proxy/happ-desktop/releases/latest/download/Happ.linux.x64.pkg.tar.zst happ || true
-happ_pkgs=""
-for hp in happ happ-desktop; do
-  if pacman -Q "$hp" >/dev/null 2>&1; then happ_pkgs="$happ_pkgs $hp"; fi
-done
-for unit in $([ -n "$happ_pkgs" ] && pacman -Ql $happ_pkgs 2>/dev/null | awk '{print $2}' | grep -E '/systemd/system/[^/]+\.service$' | xargs -r -n1 basename || true); do
-  systemctl enable --now "$unit" >/dev/null 2>&1 || echo "!! не удалось включить $unit"
-done
+install_pkg https://github.com/Happ-proxy/happ-desktop/releases/latest/download/Happ.linux.x64.pkg.tar.zst happ
 # иконка Happ для waybar: цветная (вкл) и серая (выкл) - берутся из самого пакета Happ
-happ_icons=""
-if [ -n "$happ_pkgs" ]; then
-  happ_icons="$(pacman -Ql $happ_pkgs 2>/dev/null | awk '{print $2}' | grep -iE '(icons|pixmaps)/.*\.(png|svg)$|happ[^/]*\.(png|svg)$' || true)"
-fi
-if [ -z "$happ_icons" ]; then
-  happ_icons="$(find /opt /usr/share/icons /usr/share/pixmaps -maxdepth 4 -iname '*happ*' \( -iname '*.png' -o -iname '*.svg' \) 2>/dev/null || true)"
-fi
+happ_icons="$(pacman -Ql happ 2>/dev/null | awk '{print $2}' | grep -iE '(icons|pixmaps)/.*\.(png|svg)$|happ[^/]*\.(png|svg)$' || true)"
 mkdir -p "$H/.config/waybar"
 python3 - "$H/.config/waybar" $happ_icons <<'GENEOF' || echo "!! не смог сделать иконку Happ для waybar"
 import sys
@@ -6186,8 +6450,7 @@ GENEOF
 chown "$U:$G" "$H/.config/waybar/happ-on.png" "$H/.config/waybar/happ-off.png" 2>/dev/null || true
 install_photocraft
 aur_install ONLYOFFICE onlyoffice-bin || true
-install_ytm_rs
-install_sober
+install_limusic
 # VLC и qView: ставим, но в wofi они не показываются (в allow-списке ниже их нет)
 echo "=== VLC и qView ==="
 pacman -S --noconfirm --needed vlc || echo "!! VLC не установился (скрипт продолжает работу)"
@@ -6197,6 +6460,14 @@ aur_install qView qview || true
 AUR_OK="${AUR_OK// qview/}"
 
 # приложения по умолчанию: фото -> qView, видео и аудио -> VLC (только если реально установились)
+set_mime() { # ФАЙЛ.desktop тип...
+  local app="$1" t; shift
+  [ -f "$H/.config/mimeapps.list" ] || return 0
+  for t in "$@"; do
+    sed -i "\|^$t=|d" "$H/.config/mimeapps.list"
+    sed -i "/^\[Default Applications\]/a $t=$app" "$H/.config/mimeapps.list"
+  done
+}
 qv="$(pacman -Ql qview 2>/dev/null | awk '{print $2}' | grep '/usr/share/applications/.*\.desktop$' | head -n1 | xargs -r basename || true)"
 if [ -n "$qv" ]; then
   set_mime "$qv" image/png image/jpeg image/gif image/webp image/bmp image/tiff image/avif image/x-icon image/heif
@@ -6209,39 +6480,83 @@ chown "$U:$G" "$H/.config/mimeapps.list" 2>/dev/null || true
 # OpenCode больше не нужен: убрать, если уже стоит
 rm -rf /opt/opencode /usr/local/bin/opencode /usr/share/applications/opencode.desktop /usr/share/icons/hicolor/256x256/apps/opencode.png
 gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor 2>/dev/null || true
-update-desktop-database -q /usr/share/applications "$H/.local/share/applications" 2>/dev/null || true
 
-# ================= wofi: в лаунчере только твои приложения =================
-# свой список для wofi: впиши в ~/.config/wofi-allow.txt имя пакета (zed) или файла (dev.zed.Zed.desktop), по одному в строке
-if [ ! -f "$H/.config/wofi-allow.txt" ]; then
-  printf '%s\n' '# Приложения, которые показывать в wofi (по одному в строке): имя пакета или имя .desktop-файла' \
-    '# После правки запусти install.sh ещё раз' 'zed' > "$H/.config/wofi-allow.txt"
-  chown "$U:$G" "$H/.config/wofi-allow.txt" 2>/dev/null || true
-fi
-extra_pkgs="$(grep -vE '^[[:space:]]*(#|$)' "$H/.config/wofi-allow.txt" | grep -v '\.desktop$' || true)"
-extra_desk="$(grep -E '\.desktop$' "$H/.config/wofi-allow.txt" || true)"
-allow="$( { for p in steam telegram-desktop happ happ-desktop firefox photocraft ytm-rs ytm-rs-bin zed zed-editor zed-preview $AUR_OK $extra_pkgs; do pacman -Ql "$p" 2>/dev/null; done \
-  | awk '{print $2}' | grep '^/usr/share/applications/.*\.desktop$' | while read -r f; do basename "$f"; done
-  printf '%s\n' meta-clean.desktop ytm-rs.desktop org.vinegarhq.Sober.desktop $extra_desk; } )"
-mkdir -p "$H/.local/share/applications"
-for f in /usr/share/applications/*.desktop; do
-  [ -e "$f" ] || continue
-  b="${f##*/}"; t="$H/.local/share/applications/$b"
-  if printf '%s\n' "$allow" | grep -qxF "$b"; then
-    { [ ! -f "$t" ] || ! grep -q '^# hidden-by-install' "$t"; } || rm -f "$t"
-    continue
+# ================= настройка игровых приложений (NVIDIA PRIME) =================
+# Prism Launcher: включаем использование дискретной GPU и обёртку для запуска Java/Minecraft на NVIDIA
+if command -v prismlauncher >/dev/null 2>&1; then
+  prism_cfg="$H/.local/share/PrismLauncher/prismlauncher.cfg"
+  mkdir -p "$(dirname "$prism_cfg")"
+  if [ -f "$prism_cfg" ] && [ ! -f "$prism_cfg.bak" ]; then
+    cp -p "$prism_cfg" "$prism_cfg.bak"
   fi
-  { [ ! -e "$t" ] || grep -q '^# hidden-by-install' "$t"; } || continue
-  { echo '# hidden-by-install'
-    awk '/^NoDisplay=/{next} {print} !d && /^\[Desktop Entry\]/{print "NoDisplay=true"; d=1}' "$f"; } > "$t"
-done
-chown -R "$U:$G" "$H/.local" 2>/dev/null || true
-rm -f "$H/.cache/wofi-drun"
+  python3 - "$prism_cfg" <<'PRISMEOF'
+import os
+import shutil
+import sys
+
+cfg_path = sys.argv[1]
+lines = []
+if os.path.isfile(cfg_path):
+    with open(cfg_path, encoding="utf-8", errors="replace") as f:
+        lines = f.read().splitlines()
+
+wrapper = "prime-run" if shutil.which("prime-run") else "/usr/local/bin/nvidia-run"
+updates = {
+    "UseDiscreteGpu": "true",
+    "WrapperCommand": wrapper,
+}
+
+out = []
+in_general = False
+has_general = False
+seen = set()
+
+for line in lines:
+    stripped = line.strip()
+    if stripped.startswith("[") and stripped.endswith("]"):
+        if in_general:
+            for k, v in updates.items():
+                if k not in seen:
+                    out.append(f"{k}={v}")
+                    seen.add(k)
+        in_general = (stripped == "[General]")
+        if in_general:
+            has_general = True
+        out.append(line)
+        continue
+    if in_general and "=" in line and not stripped.startswith(("#", ";")):
+        key = line.split("=", 1)[0].strip()
+        if key in updates:
+            out.append(f"{key}={updates[key]}")
+            seen.add(key)
+            continue
+    out.append(line)
+
+if in_general:
+    for k, v in updates.items():
+        if k not in seen:
+            out.append(f"{k}={v}")
+            seen.add(k)
+
+if not has_general:
+    if out and out[-1] != "":
+        out.append("")
+    out.append("[General]")
+    for k, v in updates.items():
+        out.append(f"{k}={v}")
+
+with open(cfg_path, "w", encoding="utf-8") as f:
+    f.write("\n".join(out) + "\n")
+PRISMEOF
+  chown -R "$U:$G" "$H/.local/share/PrismLauncher" 2>/dev/null || true
+fi
+
+# ================= wofi: только 5 разрешённых приложений =================
+# Остальные программы НЕ удаляются из системы - просто скрыты из меню wofi через изолированный каталог wofi-xdg
+/usr/local/bin/sync-wofi-apps "$U"
 
 # ================= чистка =================
 echo "=== Чистка мусора ==="
-orph="$(pacman -Qdtq 2>/dev/null || true)"
-[ -z "$orph" ] || pacman -Rns --noconfirm $orph || true
 pacman -Sc --noconfirm >/dev/null 2>&1 || true
 journalctl --vacuum-size=50M >/dev/null 2>&1 || true
 rm -f /tmp/*.pkg.tar.zst
@@ -6249,7 +6564,13 @@ rm -rf "$H/.cache/thumbnails"
 
 echo
 echo "Готово. ПЕРЕЗАГРУЗИСЬ (reboot). После входа на TTY1 Hyprland запустится сам."
-echo "NVIDIA: драйверы удалены, nouveau/nvidia заблокированы, карта отключена при загрузке - работает только Intel."
+echo "Графика Optimus:"
+echo "  - Intel UHD Graphics: Hyprland, Waybar, Wofi, Firefox, HAPP и обычные окна."
+echo "  - NVIDIA GTX 1650 Mobile: запускается по запросу через PRIME Render Offload (prime-run / nvidia-run), в простое спит (RTD3)."
+echo "  - Игры в Wofi (Prism Launcher + Java/Minecraft, Steam, а также Sober при наличии) настроены на запуск через NVIDIA."
+echo "  - Для отдельных игр в Steam можно также указать в Параметрах запуска: prime-run %command%"
+echo "  - GRUB: в /etc/default/grub добавлены nvidia_drm.modeset=1 и nvidia_drm.fbdev=1, grub.cfg пересобран (если установлен GRUB)."
+echo "  - Проверка после перезагрузки: nvidia-smi  и  prime-run glxinfo | grep 'OpenGL renderer'"
 echo "Профили питания: кнопка справа в waybar (энергосбережение / баланс / производительность)."
 echo "Happ VPN: иконка слева от раскладки в waybar - клик включает/выключает VPN (сервер выбери один раз в самом Happ)."
 echo "Обои: положи картинки в ~/Pictures/wall (светлые аниме-обои дадут вид как на фото)."
