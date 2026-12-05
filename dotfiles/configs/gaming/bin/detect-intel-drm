@@ -1,0 +1,10 @@
+#!/bin/sh
+# Возвращает /dev/dri/cardX встроенной графики Intel (vendor 0x8086)
+for card in /sys/class/drm/card[0-9]*; do
+  case "${card##*/}" in *-* ) continue ;; esac
+  if [ -r "$card/device/vendor" ] && [ "$(cat "$card/device/vendor" 2>/dev/null)" = "0x8086" ]; then
+    printf '%s\n' "/dev/dri/${card##*/}"
+    exit 0
+  fi
+done
+exit 1

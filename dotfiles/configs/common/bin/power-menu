@@ -1,0 +1,215 @@
+#!/usr/bin/python3
+import os
+import re
+import subprocess
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk, Pango
+
+LOCK = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "power-menu.pid")
+CSS = b"""
+* { font-family: "DejaVu Sans Mono", "FontAwesome", monospace; }
+window { background-color: rgba(4,7,5,0.60); }
+.card { background-color: rgba(15,20,16,0.85); border: 1px solid rgba(169,204,130,0.45);
+border-radius: 20px; padding: 22px 24px 14px 24px; }
+button { background-image: none; background-color: rgba(169,204,130,0.06); color: #e4ebe2;
+border: 1px solid rgba(169,204,130,0.25); border-radius: 16px; box-shadow: none; padding: 0; }
+button:hover, button:focus { background-color: rgba(169,204,130,0.18); border-color: #a9cc82; }
+button.danger { color: #d98b7d; border-color: rgba(217,139,125,0.45); }
+button.danger:hover, button.danger:focus { background-color: rgba(217,139,125,0.20); border-color: #d98b7d; }
+.icon { font-size: 30px; }
+.name { font-size: 11px; }
+.key { color: #8a9a82; font-size: 9px; }
+.hint { color: #75846d; font-size: 9px; }
+"""
+
+ITEMS = (
+    ("\uf011", "Выключить", "P", "poweroff", True),
+    ("\uf021", "Перезагрузить", "R", "reboot", False),
+    ("\uf186", "Сон", "S", "suspend", False),
+    ("\uf08b", "Выйти", "E", "exit", False),
+)
+
+
+def running():
+    try:
+        with open(LOCK) as f:
+            pid = int(f.read().strip())
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return pid if b"power-menu" in f.read() else 0
+    except Exception:
+        return 0
+
+
+def drop_lock():
+    try:
+        os.remove(LOCK)
+    except OSError:
+        pass
+
+
+def logout():
+    # сначала обычная команда Hyprland, потом вариант для Lua-конфига, в конце - через logind
+    for args in (["hyprctl", "dispatch", "exit"], ["hyprctl", "dispatch", "hl.dsp.exit()"]):
+        try:
+            r = subprocess.run(args, capture_output=True, text=True, timeout=3)
+            if r.returncode == 0 and r.stdout.strip().lower().startswith("ok"):
+                return
+        except Exception:
+            pass
+    sid = os.environ.get("XDG_SESSION_ID")
+    try:
+        if sid:
+            subprocess.Popen(["loginctl", "terminate-session", sid], start_new_session=True)
+        else:
+            subprocess.Popen(["loginctl", "terminate-user", os.environ.get("USER", "")], start_new_session=True)
+    except Exception:
+        pass
+
+
+FA_FONT = "FontAwesome"
+
+
+class Glyph(Gtk.DrawingArea):
+    # иконка рисуется по центру реального контура глифа, а не по рамке строки,
+    # поэтому боковые отступы шрифта не сдвигают её вправо
+    def __init__(self, text, size, w=56, h=44):
+        super().__init__()
+        self.text, self.size = text, size
+        self.set_size_request(w, h)
+        self.set_halign(Gtk.Align.CENTER)
+        self.get_style_context().add_class("icon")
+        self.connect("draw", self.on_draw)
+
+    def on_draw(self, widget, cr):
+        alloc = widget.get_allocation()
+        layout = widget.create_pango_layout(self.text)
+        fd = Pango.FontDescription()
+        fd.set_family(FA_FONT + ",Symbols Nerd Font Mono,Symbols Nerd Font")
+        fd.set_absolute_size(self.size * Pango.SCALE)
+        layout.set_font_description(fd)
+        ink, _logical = layout.get_pixel_extents()
+        x = round((alloc.width - ink.width) / 2 - ink.x)
+        y = round((alloc.height - ink.height) / 2 - ink.y)
+        Gtk.render_layout(widget.get_style_context(), cr, x, y, layout)
+        return False
+
+
+class PowerMenu(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="power-menu")
+        self.set_decorated(False)
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual:
+            self.set_visual(visual)
+        for rule in re.findall(rb"[^{}]+\{[^{}]*\}", CSS):
+            prov = Gtk.CssProvider()
+            try:
+                prov.load_from_data(rule)
+            except GLib.Error:
+                continue
+            Gtk.StyleContext.add_provider_for_screen(screen, prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        bg = Gtk.EventBox()
+        bg.set_visible_window(False)
+        bg.connect("button-press-event", lambda w, e: self.quit())
+        hold = Gtk.EventBox()
+        hold.set_visible_window(False)
+        hold.set_halign(Gtk.Align.CENTER)
+        hold.set_valign(Gtk.Align.CENTER)
+        hold.connect("button-press-event", lambda w, e: True)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        card.get_style_context().add_class("card")
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        self.buttons = []
+        self.keys = {}
+        for icon, name, key, cmd, danger in ITEMS:
+            b = Gtk.Button()
+            b.set_size_request(132, 112)
+            if danger:
+                b.get_style_context().add_class("danger")
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            col.set_valign(Gtk.Align.CENTER)
+            col.pack_start(Glyph(icon, 30), False, False, 0)
+            for text, cls in ((name, "name"), (key, "key")):
+                lab = Gtk.Label(label=text)
+                lab.set_halign(Gtk.Align.CENTER)
+                lab.get_style_context().add_class(cls)
+                col.pack_start(lab, False, False, 0)
+            b.add(col)
+            b.connect("clicked", lambda w, c=cmd: self.run(c))
+            row.pack_start(b, False, False, 0)
+            self.buttons.append(b)
+            self.keys[key.lower()] = cmd
+        hint = Gtk.Label(label="← →  выбор    Enter  подтвердить    Esc  закрыть")
+        hint.get_style_context().add_class("hint")
+        card.pack_start(row, False, False, 0)
+        card.pack_start(hint, False, False, 0)
+        hold.add(card)
+        bg.add(hold)
+        self.add(bg)
+        self.connect("key-press-event", self.on_key)
+        self.fullscreen()
+
+    def focus_step(self, d):
+        cur = self.get_focus()
+        i = self.buttons.index(cur) if cur in self.buttons else -1
+        self.buttons[(i + d) % len(self.buttons)].grab_focus()
+
+    def on_key(self, w, ev):
+        k = Gdk.keyval_name(ev.keyval) or ""
+        if k == "Escape":
+            self.quit()
+        elif k in ("Left", "Up", "ISO_Left_Tab"):
+            self.focus_step(-1)
+        elif k in ("Right", "Down", "Tab"):
+            self.focus_step(1)
+        elif k.lower() in self.keys:
+            self.run(self.keys[k.lower()])
+        else:
+            return False
+        return True
+
+    def run(self, cmd):
+        self.hide()
+        if cmd == "exit":
+            logout()
+        else:
+            subprocess.Popen(["systemctl", cmd], start_new_session=True)
+        self.quit()
+
+    def quit(self):
+        self.destroy()
+
+
+def on_destroy(*_):
+    drop_lock()
+    Gtk.main_quit()
+
+
+def main():
+    GLib.set_prgname("power-menu")
+    GLib.set_application_name("power-menu")
+    pid = running()
+    if pid:
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            pass
+        drop_lock()
+        return
+    w = PowerMenu()
+    w.connect("destroy", on_destroy)
+    w.show_all()
+    try:
+        with open(LOCK, "w") as f:
+            f.write(str(os.getpid()))
+    except OSError:
+        pass
+    w.buttons[0].grab_focus()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

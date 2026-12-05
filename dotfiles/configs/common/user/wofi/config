@@ -1,0 +1,7 @@
+width=520
+height=330
+prompt=Поиск...
+allow_images=true
+image_size=20
+insensitive=true
+hide_on_select=true

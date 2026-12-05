@@ -1,0 +1,427 @@
+#!/usr/bin/python3
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk, Pango
+
+try:
+    gi.require_version("GtkLayerShell", "0.1")
+    from gi.repository import GtkLayerShell
+except (ValueError, ImportError):
+    GtkLayerShell = None
+
+BAR_GAP = 38  # отступ сверху: высота waybar + небольшой зазор
+
+NAME = "year-calendar"
+LOCK = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), NAME + ".pid")
+FA_FONT = "FontAwesome"
+BASE_CSS = b"""
+* { font-family: "DejaVu Sans Mono", "FontAwesome", monospace; }
+window { background-color: rgba(4,7,5,0.60); }
+window.popup { background-color: rgba(0,0,0,0); }
+.pcard { padding: 14px 16px 12px 16px; border-radius: 16px; }
+.card { background-color: rgba(15,20,16,0.90); border: 1px solid rgba(169,204,130,0.45);
+border-radius: 20px; padding: 20px 24px 14px 24px; }
+.title { color: #e4ebe2; font-size: 14px; }
+.sub { color: #8a9a82; font-size: 10px; }
+.sect { color: #8a9a82; font-size: 9px; }
+.name { color: #e4ebe2; font-size: 11px; }
+.pct { color: #a8b8a0; font-size: 10px; }
+.err { color: #d98b7d; font-size: 10px; }
+.ok { color: #a9cc82; font-size: 10px; }
+.hint { color: #75846d; font-size: 9px; }
+button { background-image: none; background-color: rgba(169,204,130,0.06); color: #e4ebe2;
+border: 1px solid rgba(169,204,130,0.25); border-radius: 12px; box-shadow: none;
+padding: 2px 10px; min-height: 0; min-width: 0; }
+button:hover, button:focus { background-color: rgba(169,204,130,0.18); border-color: #a9cc82; }
+button.off { color: #d98b7d; border-color: rgba(217,139,125,0.45); }
+entry { background-image: none; background-color: rgba(169,204,130,0.06); color: #e4ebe2;
+border: 1px solid rgba(169,204,130,0.25); border-radius: 12px; box-shadow: none; padding: 3px 10px; min-height: 0; }
+entry:focus { border-color: #a9cc82; }
+scale trough { background-color: rgba(169,204,130,0.18); background-image: none; border: none;
+border-radius: 4px; min-height: 6px; }
+scale highlight { background-color: #a9cc82; background-image: none; border: none; border-radius: 4px; }
+scale slider { background-color: #e4ebe2; background-image: none; border: none; box-shadow: none;
+border-radius: 50%; min-width: 16px; min-height: 16px; margin: -5px; }
+scale.muted highlight { background-color: #75846d; }
+scale.muted slider { background-color: #a8b8a0; }
+scrolledwindow, viewport { background-color: transparent; }
+scrollbar slider { background-color: rgba(169,204,130,0.35); border-radius: 4px; min-width: 6px; min-height: 6px; margin: 0; }
+scrollbar { background: transparent; border: none; }
+"""
+
+
+def running():
+    try:
+        with open(LOCK) as f:
+            pid = int(f.read().strip())
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return pid if NAME.encode() in f.read() else 0
+    except Exception:
+        return 0
+
+
+def drop_lock():
+    try:
+        os.remove(LOCK)
+    except OSError:
+        pass
+
+
+def apply_css(screen, css):
+    for rule in re.findall(rb"[^{}]+\{[^{}]*\}", css):
+        prov = Gtk.CssProvider()
+        try:
+            prov.load_from_data(rule)
+        except GLib.Error:
+            continue
+        Gtk.StyleContext.add_provider_for_screen(screen, prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+
+def label(text, cls=None, xalign=0.5, chars=None):
+    lab = Gtk.Label(label=text, xalign=xalign)
+    if cls:
+        lab.get_style_context().add_class(cls)
+    if chars:
+        lab.set_width_chars(chars)
+    return lab
+
+
+class Glyph(Gtk.DrawingArea):
+    # иконка рисуется по центру реального контура глифа, а не по рамке строки,
+    # поэтому боковые отступы шрифта не сдвигают её вправо
+    def __init__(self, text, size, w=40, h=30, cls=None):
+        super().__init__()
+        self.text, self.size = text, size
+        self.set_size_request(w, h)
+        self.set_halign(Gtk.Align.CENTER)
+        self.set_valign(Gtk.Align.CENTER)
+        ctx = self.get_style_context()
+        ctx.add_class("icon")
+        if cls:
+            ctx.add_class(cls)
+        self.connect("draw", self.on_draw)
+
+    def set_text(self, text):
+        self.text = text
+        self.queue_draw()
+
+    def on_draw(self, widget, cr):
+        alloc = widget.get_allocation()
+        layout = widget.create_pango_layout(self.text)
+        fd = Pango.FontDescription()
+        fd.set_family(FA_FONT + ",Symbols Nerd Font Mono,Symbols Nerd Font")
+        fd.set_absolute_size(self.size * Pango.SCALE)
+        layout.set_font_description(fd)
+        ink, _logical = layout.get_pixel_extents()
+        x = round((alloc.width - ink.width) / 2 - ink.x)
+        y = round((alloc.height - ink.height) / 2 - ink.y)
+        Gtk.render_layout(widget.get_style_context(), cr, x, y, layout)
+        return False
+
+
+def sh(args, timeout=3, env=None):
+    try:
+        return subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=env)
+    except Exception:
+        return None
+
+
+def fire(args):
+    threading.Thread(target=sh, args=(args,), daemon=True).start()
+
+
+def use_layer(win):
+    """Делает окно слоем поверх всего (layer-shell). False - если не получилось."""
+    if GtkLayerShell is None:
+        return False
+    try:
+        if not GtkLayerShell.is_supported():
+            return False
+        GtkLayerShell.init_for_window(win)
+        GtkLayerShell.set_namespace(win, NAME)
+        GtkLayerShell.set_layer(win, GtkLayerShell.Layer.OVERLAY)
+        for edge in (GtkLayerShell.Edge.TOP, GtkLayerShell.Edge.BOTTOM,
+                     GtkLayerShell.Edge.LEFT, GtkLayerShell.Edge.RIGHT):
+            GtkLayerShell.set_anchor(win, edge, True)
+        GtkLayerShell.set_exclusive_zone(win, -1)
+        if hasattr(GtkLayerShell, "KeyboardMode"):
+            GtkLayerShell.set_keyboard_mode(win, GtkLayerShell.KeyboardMode.EXCLUSIVE)
+        else:
+            GtkLayerShell.set_keyboard_interactivity(win, True)
+        return True
+    except Exception:
+        return False
+
+
+def pointer_x():
+    """X курсора внутри его монитора и ширина монитора (логические пиксели)."""
+    try:
+        r = sh(["hyprctl", "cursorpos", "-j"], 2)
+        try:
+            cx = float(json.loads(r.stdout)["x"])
+        except ValueError:
+            cx = float(re.findall(r"-?\d+", r.stdout)[0])
+        mons = json.loads(sh(["hyprctl", "monitors", "-j"], 2).stdout)
+        for m in mons:
+            sc = float(m.get("scale", 1)) or 1.0
+            w = m["width"] / sc
+            if m["x"] <= cx < m["x"] + w:
+                return cx - m["x"], w
+    except Exception:
+        pass
+    return None, None
+
+
+def screen_width():
+    try:
+        disp = Gdk.Display.get_default()
+        mon = disp.get_primary_monitor() or disp.get_monitor(0)
+        return mon.get_geometry().width
+    except Exception:
+        return 1920
+
+
+class Overlay(Gtk.Window):
+    def __init__(self, extra_css=b"", popup=True):
+        super().__init__(title=NAME)
+        self.set_decorated(False)
+        self.is_popup = popup
+        self.layer = popup and use_layer(self)
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual:
+            self.set_visual(visual)
+        apply_css(screen, BASE_CSS + extra_css)
+        if self.layer:
+            self.get_style_context().add_class("popup")
+        bg = Gtk.EventBox()
+        bg.set_visible_window(False)
+        bg.connect("button-press-event", lambda w, e: self.quit())
+        self.hold = Gtk.EventBox()
+        self.hold.set_visible_window(False)
+        self.hold.set_halign(Gtk.Align.CENTER)
+        self.hold.set_valign(Gtk.Align.CENTER)
+        self.hold.connect("button-press-event", lambda w, e: True)
+        self.card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        ctx = self.card.get_style_context()
+        ctx.add_class("card")
+        if self.layer:
+            ctx.add_class("pcard")
+        self.hold.add(self.card)
+        bg.add(self.hold)
+        self.add(bg)
+        self.connect("key-press-event", self.on_key)
+        if not self.layer:
+            self.fullscreen()
+
+    def place_card(self):
+        """Всплывающее окно: под иконкой, на которую нажали (по позиции курсора)."""
+        if not self.layer:
+            return
+        cx, width = pointer_x()
+        if cx is None:
+            width = screen_width()
+            cx = width - 150
+        self.anchor_cx, self.mon_w = cx, width
+        self.hold.set_halign(Gtk.Align.START)
+        self.hold.set_valign(Gtk.Align.START)
+        self.hold.set_margin_top(BAR_GAP)
+        self.fit_card(self.card.get_preferred_width()[1])
+        # если содержимое потом стало шире (список сетей и т.п.) - сдвигаем обратно в экран
+        self.card.connect("size-allocate", lambda w, a: GLib.idle_add(self.fit_card, a.width))
+
+    def fit_card(self, cw):
+        x = int(max(8, min(self.anchor_cx - cw / 2, self.mon_w - cw - 8)))
+        if x != self.hold.get_margin_start():
+            self.hold.set_margin_start(x)
+
+    def on_key(self, w, ev):
+        k = Gdk.keyval_name(ev.keyval) or ""
+        if k == "Escape":
+            self.quit()
+            return True
+        return self.key(k, ev)
+
+    def key(self, name, ev):
+        return False
+
+    def quit(self):
+        self.destroy()
+
+
+def on_destroy(*_):
+    drop_lock()
+    Gtk.main_quit()
+
+
+def run(cls):
+    GLib.set_prgname(NAME)
+    GLib.set_application_name(NAME)
+    pid = running()
+    if pid:
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            pass
+        drop_lock()
+        return
+    w = cls()
+    w.connect("destroy", on_destroy)
+    w.show_all()      # сначала показываем: у скрытых виджетов ширина считается как 0
+    w.place_card()
+    try:
+        with open(LOCK, "w") as f:
+            f.write(str(os.getpid()))
+    except OSError:
+        pass
+    first = getattr(w, "first", None)
+    if first is not None:
+        first.grab_focus()
+    Gtk.main()
+
+
+import calendar
+import datetime
+
+EXTRA_CSS = b"""
+.ycard { padding: 18px 24px 14px 24px; }
+.year { color: #e4ebe2; font-size: 20px; }
+.mon { background-color: rgba(169,204,130,0.04); border: 1px solid rgba(169,204,130,0.15);
+border-radius: 14px; padding: 8px 10px 8px 10px; }
+.mon.cur { border-color: rgba(169,204,130,0.55); background-color: rgba(169,204,130,0.08); }
+.mtitle { color: #a9cc82; font-size: 12px; }
+.mon.cur .mtitle { color: #c4dfa0; }
+.wd { color: #8a9a82; font-size: 9px; }
+.wd.we { color: #b07d74; }
+.day { color: #e4ebe2; font-size: 11px; border-radius: 11px; }
+.day.we { color: #d98b7d; }
+.day.today { background-color: #a9cc82; color: #0f1410; }
+button.nav { padding: 2px 8px; }
+"""
+MONTHS = ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
+          "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"]
+WEEKDAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+LEFT, RIGHT = "\uf053", "\uf054"
+
+
+def screen_height():
+    try:
+        disp = Gdk.Display.get_default()
+        mon = disp.get_primary_monitor() or disp.get_monitor(0)
+        return mon.get_geometry().height
+    except Exception:
+        return 1080
+
+
+class YearCal(Overlay):
+    def __init__(self):
+        super().__init__(EXTRA_CSS, popup=False)
+        self.first = None
+        self.today = datetime.date.today()
+        self.year = self.today.year
+        tall = screen_height() >= 900
+        self.dw, self.dh = (28, 22) if tall else (24, 18)
+        card = self.card
+        card.get_style_context().add_class("ycard")
+        card.set_spacing(12)
+        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.b_prev = self.nav_button(LEFT, -1)
+        self.b_next = self.nav_button(RIGHT, 1)
+        self.year_lbl = label("", "year")
+        today_btn = Gtk.Button(label="Сегодня")
+        today_btn.connect("clicked", lambda *_: self.go_today())
+        head.pack_start(self.b_prev, False, False, 0)
+        head.pack_start(self.year_lbl, False, False, 6)
+        head.pack_start(self.b_next, False, False, 0)
+        head.pack_end(today_btn, False, False, 0)
+        card.pack_start(head, False, False, 0)
+        self.holder = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        card.pack_start(self.holder, False, False, 0)
+        card.pack_start(label("← →  год    Home  сегодня    Esc  закрыть", "hint"), False, False, 0)
+        self.first = today_btn
+        self.render_year()
+
+    def nav_button(self, glyph, step):
+        b = Gtk.Button()
+        b.get_style_context().add_class("nav")
+        b.add(Glyph(glyph, 13, 22, 22))
+        b.connect("clicked", lambda *_: self.shift(step))
+        return b
+
+    def shift(self, step):
+        y = self.year + step
+        if 1 <= y <= 9998:
+            self.year = y
+            self.render_year()
+
+    def go_today(self):
+        self.year = self.today.year
+        self.render_year()
+
+    def key(self, name, ev):
+        if name in ("Left", "Page_Up", "Up"):
+            self.shift(-1)
+        elif name in ("Right", "Page_Down", "Down"):
+            self.shift(1)
+        elif name == "Home":
+            self.go_today()
+        else:
+            return False
+        return True
+
+    def render_year(self):
+        for c in self.holder.get_children():
+            self.holder.remove(c)
+            c.destroy()
+        grid = Gtk.Grid()
+        grid.set_column_spacing(14)
+        grid.set_row_spacing(14)
+        grid.set_column_homogeneous(True)
+        for m in range(1, 13):
+            grid.attach(self.month(m), (m - 1) % 4, (m - 1) // 4, 1, 1)
+        self.holder.pack_start(grid, False, False, 0)
+        self.year_lbl.set_text(str(self.year))
+        self.holder.show_all()
+
+    def month(self, m):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        ctx = box.get_style_context()
+        ctx.add_class("mon")
+        if (self.year, m) == (self.today.year, self.today.month):
+            ctx.add_class("cur")
+        box.pack_start(label(MONTHS[m - 1], "mtitle", xalign=0), False, False, 0)
+        g = Gtk.Grid()
+        g.set_column_spacing(2)
+        g.set_row_spacing(2)
+        for i, w in enumerate(WEEKDAYS):
+            lab = label(w, "wd")
+            if i >= 5:
+                lab.get_style_context().add_class("we")
+            lab.set_size_request(self.dw, 16)
+            g.attach(lab, i, 0, 1, 1)
+        weeks = calendar.monthcalendar(self.year, m)
+        while len(weeks) < 6:
+            weeks.append([0] * 7)
+        for r, wk in enumerate(weeks):
+            for c, d in enumerate(wk):
+                lab = label(str(d) if d else "", "day")
+                lab.set_size_request(self.dw, self.dh)
+                lc = lab.get_style_context()
+                if c >= 5:
+                    lc.add_class("we")
+                if d and datetime.date(self.year, m, d) == self.today:
+                    lc.add_class("today")
+                g.attach(lab, c, r + 1, 1, 1)
+        box.pack_start(g, False, False, 0)
+        return box
+
+
+if __name__ == "__main__":
+    run(YearCal)

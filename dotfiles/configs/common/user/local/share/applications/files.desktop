@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Files
+Exec=/usr/local/bin/files %f
+Icon=system-file-manager
+Terminal=false
+NoDisplay=true
+Categories=System;FileManager;
+MimeType=inode/directory;
+StartupWMClass=files

@@ -1,0 +1,17 @@
+[Default Applications]
+inode/directory=files.desktop
+image/png=firefox.desktop
+image/jpeg=firefox.desktop
+image/gif=firefox.desktop
+image/webp=firefox.desktop
+image/svg+xml=firefox.desktop
+application/pdf=firefox.desktop
+video/mp4=firefox.desktop
+video/webm=firefox.desktop
+audio/mpeg=firefox.desktop
+audio/ogg=firefox.desktop
+audio/flac=firefox.desktop
+audio/x-wav=firefox.desktop
+x-scheme-handler/http=firefox.desktop
+x-scheme-handler/https=firefox.desktop
+text/html=firefox.desktop

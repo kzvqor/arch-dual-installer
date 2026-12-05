@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Установщик пакетов Arch
+Exec=/usr/local/bin/pkg-install %f
+Terminal=false
+NoDisplay=true
+MimeType=application/x-zstd-compressed-tar;

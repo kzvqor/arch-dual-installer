@@ -1,0 +1,141 @@
+{
+  "layer": "top",
+  "position": "top",
+  "height": 32,
+  "spacing": 4,
+  "modules-left": ["custom/launcher", "hyprland/workspaces"],
+  "modules-center": ["clock#time", "clock#date"],
+  "modules-right": ["tray", "custom/happ-status", "image#happ", "hyprland/language", "network", "pulseaudio", "backlight", "battery", "custom/performance"],
+  "custom/launcher": {
+    "format": "◈",
+    "tooltip": true,
+    "tooltip-format": "Приложения",
+    "on-click": "/usr/local/bin/hypr-launcher"
+  },
+  "hyprland/workspaces": {
+    "format": "{name}",
+    "on-click": "activate",
+    "all-outputs": true,
+    "disable-scroll": true,
+    "persistent-workspaces": {
+      "*": 5
+    }
+  },
+  "clock#time": {
+    "format": "󰥔  {:%H:%M}",
+    "tooltip": true,
+    "tooltip-format": "<tt><small>{calendar}</small></tt>",
+    "calendar": {
+      "mode": "month",
+      "mode-mon-col": 3,
+      "weeks-pos": "right",
+      "on-scroll": 1,
+      "format": {
+        "months": "<span color='#c4dfa0'><b>{}</b></span>",
+        "days": "<span color='#e4ebe2'>{}</span>",
+        "weeks": "<span color='#6e944f'>W{}</span>",
+        "weekdays": "<span color='#a9cc82'><b>{}</b></span>",
+        "today": "<span color='#c4dfa0'><b><u>{}</u></b></span>"
+      }
+    },
+    "actions": {
+      "on-click": "mode",
+      "on-click-right": "shift_reset",
+      "on-scroll-up": "shift_up",
+      "on-scroll-down": "shift_down"
+    }
+  },
+  "clock#date": {
+    "format": "{:%a %d %b}",
+    "tooltip": true,
+    "tooltip-format": "<tt><small>{calendar}</small></tt>",
+    "calendar": {
+      "mode": "month",
+      "mode-mon-col": 3,
+      "weeks-pos": "right",
+      "on-scroll": 1,
+      "format": {
+        "months": "<span color='#c4dfa0'><b>{}</b></span>",
+        "days": "<span color='#e4ebe2'>{}</span>",
+        "weeks": "<span color='#6e944f'>W{}</span>",
+        "weekdays": "<span color='#a9cc82'><b>{}</b></span>",
+        "today": "<span color='#c4dfa0'><b><u>{}</u></b></span>"
+      }
+    },
+    "actions": {
+      "on-click-right": "shift_reset",
+      "on-scroll-up": "shift_up",
+      "on-scroll-down": "shift_down"
+    },
+    "on-click": "/usr/local/bin/year-calendar"
+  },
+  "hyprland/language": {
+    "format": "󰌌  {short}",
+    "tooltip": true
+  },
+  "tray": {
+    "icon-size": 1,
+    "spacing": 0
+  },
+  "custom/happ-status": {
+    "exec": "/usr/local/bin/happ-vpn label-line",
+    "return-type": "json",
+    "interval": "once",
+    "signal": 8,
+    "tooltip": false
+  },
+  "image#happ": {
+    "exec": "/usr/local/bin/happ-vpn icon",
+    "interval": 2,
+    "size": 14,
+    "signal": 9,
+    "on-click": "/usr/local/bin/happ-vpn toggle"
+  },
+  "network": {
+    "format-wifi": "{icon}",
+    "format-ethernet": "󰈀",
+    "format-linked": "󰈀",
+    "format-disconnected": "󰤮",
+    "format-disabled": "󰤮",
+    "format-icons": ["󰤯", "󰤟", "󰤢", "󰤥", "󰤨"],
+    "tooltip-format-wifi": "{essid} · {signalStrength}%\n{ipaddr}",
+    "tooltip-format-ethernet": "{ifname}\n{ipaddr}",
+    "tooltip-format-disconnected": "Нет подключения",
+    "interval": 5,
+    "on-click": "/usr/local/bin/network-menu"
+  },
+  "pulseaudio": {
+    "format": "{icon}  {volume}%",
+    "format-muted": "󰖁  0%",
+    "format-icons": {
+      "default": ["󰕿", "󰖀", "󰕾"]
+    },
+    "scroll-step": 5,
+    "max-volume": 100,
+    "on-click": "/usr/local/bin/volume-click",
+    "on-scroll-up": "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+",
+    "on-scroll-down": "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-"
+  },
+  "backlight": {
+    "format": "{icon}  {percent}%",
+    "format-icons": ["󰃞", "󰃟", "󰃠"],
+    "on-scroll-up": "brightnessctl set 5%+",
+    "on-scroll-down": "brightnessctl set 5%-"
+  },
+  "battery": {
+    "format": "{icon}  {capacity}%",
+    "format-charging": "󰂄  {capacity}%",
+    "format-plugged": "󰚥  {capacity}%",
+    "format-icons": ["󰂎", "󰁺", "󰁻", "󰁼", "󰁽", "󰁾", "󰁿", "󰂀", "󰂁", "󰂂", "󰁹"],
+    "states": {
+      "warning": 25,
+      "critical": 10
+    }
+  },
+  "custom/performance": {
+    "format": "󱐋",
+    "tooltip": true,
+    "tooltip-format": "Профиль питания",
+    "on-click": "/usr/local/bin/performance-menu"
+  }
+}

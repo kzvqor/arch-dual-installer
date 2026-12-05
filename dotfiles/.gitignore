@@ -1,0 +1,17 @@
+# Логи и временные файлы установщика
+*.log
+logs/
+*.tmp
+tmp/
+*.bak
+
+# Локальные секреты (пароли задаются интерактивно или в локальном файле, не попадают в Git)
+.install.secrets*
+*.env
+!.env.example
+
+# Кэш Python и редакторов
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db

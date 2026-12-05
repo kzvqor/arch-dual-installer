@@ -1,0 +1,15 @@
+#!/bin/sh
+# Восстанавливает исходные XDG_DATA_* перед запуском приложения из изолированного wofi
+[ $# -gt 0 ] || exit 1
+if [ -n "${WOFI_ORIG_XDG_DATA_HOME:-}" ]; then
+  export XDG_DATA_HOME="$WOFI_ORIG_XDG_DATA_HOME"
+else
+  unset XDG_DATA_HOME
+fi
+if [ -n "${WOFI_ORIG_XDG_DATA_DIRS:-}" ]; then
+  export XDG_DATA_DIRS="$WOFI_ORIG_XDG_DATA_DIRS"
+else
+  unset XDG_DATA_DIRS
+fi
+unset WOFI_ORIG_XDG_DATA_HOME WOFI_ORIG_XDG_DATA_DIRS
+exec "$@"

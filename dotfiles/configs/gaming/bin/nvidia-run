@@ -1,0 +1,10 @@
+#!/bin/sh
+# Запуск приложения/игры на дискретной NVIDIA через PRIME Render Offload
+[ $# -gt 0 ] || exit 1
+if command -v prime-run >/dev/null 2>&1; then
+  exec prime-run "$@"
+fi
+export __NV_PRIME_RENDER_OFFLOAD=1
+export __VK_LAYER_NV_optimus=NVIDIA_only
+export __GLX_VENDOR_LIBRARY_NAME=nvidia
+exec "$@"

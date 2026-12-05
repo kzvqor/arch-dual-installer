@@ -1,0 +1,21 @@
+#!/usr/bin/python3
+import json
+import subprocess
+
+INFO = {
+    "power-saver": ("\uf06c", "Энергосбережение"),
+    "balanced": ("\uf24e", "Баланс"),
+    "performance": ("\uf0e7", "Производительность"),
+}
+
+try:
+    cur = subprocess.run(["powerprofilesctl", "get"], capture_output=True, text=True, timeout=3).stdout.strip()
+except Exception:
+    cur = ""
+
+if cur in INFO:
+    icon, name = INFO[cur]
+    out = {"text": icon, "tooltip": "Профиль питания: " + name, "class": cur}
+else:
+    out = {"text": "\uf0e7", "tooltip": "Профиль питания: служба недоступна", "class": "unknown"}
+print(json.dumps(out, ensure_ascii=False))

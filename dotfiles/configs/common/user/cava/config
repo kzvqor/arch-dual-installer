@@ -1,0 +1,11 @@
+[general]
+bar_width = 2
+bar_spacing = 1
+
+[color]
+gradient = 1
+gradient_count = 4
+gradient_color_1 = '#2c3d22'
+gradient_color_2 = '#4a6634'
+gradient_color_3 = '#6e944f'
+gradient_color_4 = '#a9cc82'

@@ -1,0 +1,430 @@
+#!/usr/bin/python3
+import configparser
+import os
+import pwd
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+
+# Строит изолированный каталог ~/.local/share/wofi-xdg с ровно 5 разрешёнными ярлыками:
+#   1. Prism Launcher (Minecraft) -> NVIDIA PRIME
+#   2. Sober (Roblox)             -> NVIDIA PRIME
+#   3. Steam                      -> NVIDIA PRIME
+#   4. Firefox                    -> Intel
+#   5. HAPP                       -> Intel
+
+def target_user():
+    if len(sys.argv) > 1 and sys.argv[1]:
+        return pwd.getpwnam(sys.argv[1])
+    if os.geteuid() == 0 and os.environ.get("SUDO_USER"):
+        return pwd.getpwnam(os.environ["SUDO_USER"])
+    return pwd.getpwuid(os.getuid())
+
+
+PW = target_user()
+USER_NAME = PW.pw_name
+HOME = PW.pw_dir
+UID = PW.pw_uid
+GID = PW.pw_gid
+APPS_USER_DIR = os.path.join(HOME, ".local", "share", "applications")
+WOFI_XDG = os.path.join(HOME, ".local", "share", "wofi-xdg")
+WOFI_APPS = os.path.join(WOFI_XDG, "applications")
+WOFI_ICONS = os.path.join(WOFI_XDG, "icons")
+CACHE_FILE = os.path.join(HOME, ".cache", "wofi-drun")
+
+FLATPAK_APP_DIRS = [
+    os.path.join(HOME, ".local", "share", "flatpak", "exports", "share", "applications"),
+    "/var/lib/flatpak/exports/share/applications",
+]
+FLATPAK_ICON_DIRS = [
+    os.path.join(HOME, ".local", "share", "flatpak", "exports", "share", "icons"),
+    "/var/lib/flatpak/exports/share/icons",
+]
+SYS_APP_DIRS = [
+    "/usr/local/share/applications",
+    "/usr/share/applications",
+]
+
+
+def as_target_user(cmd):
+    if os.geteuid() == UID:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    return subprocess.run(
+        ["runuser", "-u", USER_NAME, "--", "env", f"HOME={HOME}", *cmd],
+        capture_output=True, text=True, timeout=10,
+    )
+
+
+def parse_desktop(path):
+    if not path or not os.path.isfile(path):
+        return {}
+    cp = configparser.ConfigParser(interpolation=None)
+    try:
+        cp.read(path, encoding="utf-8")
+        if "Desktop Entry" in cp:
+            return dict(cp["Desktop Entry"])
+    except Exception:
+        pass
+    return {}
+
+
+def clean_exec(raw):
+    # Убираем desktop field codes (%f, %F, %u, %U, %i, %c, %k и т.д.)
+    return re.sub(r"\s+%[fFuUdDnNickvm]", "", raw or "").strip()
+
+
+def resolve_icon_path(icon_name, extra_dirs):
+    if not icon_name:
+        return ""
+    if os.path.isabs(icon_name) and os.path.exists(icon_name):
+        return icon_name
+    candidates = []
+    for base in extra_dirs:
+        if not os.path.isdir(base):
+            continue
+        for root, _, files in os.walk(base):
+            for ext_rank, ext in enumerate((".svg", ".png", ".xpm")):
+                cand = icon_name + ext
+                if cand in files:
+                    full = os.path.join(root, cand)
+                    if ext == ".svg" or "scalable" in root:
+                        score = (2, 10000 - ext_rank)
+                    else:
+                        m = re.search(r"(\d+)x\d+", root)
+                        score = (1 if ext == ".png" else 0, int(m.group(1)) if m else 0)
+                    candidates.append((score, full))
+    if candidates:
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        return candidates[0][1]
+    return icon_name
+
+
+def cleanup_legacy_hidden():
+    # Удаляем старые заглушки # hidden-by-install, чтобы не скрывать приложения от других утилит (Files и т.п.)
+    if not os.path.isdir(APPS_USER_DIR):
+        return
+    for name in os.listdir(APPS_USER_DIR):
+        p = os.path.join(APPS_USER_DIR, name)
+        if not name.endswith(".desktop") or not os.path.isfile(p):
+            continue
+        try:
+            with open(p, encoding="utf-8", errors="ignore") as f:
+                first = f.readline()
+            if first.startswith("# hidden-by-install"):
+                os.remove(p)
+        except OSError:
+            pass
+
+
+def link_xdg_resources():
+    os.makedirs(WOFI_APPS, exist_ok=True)
+    os.makedirs(WOFI_ICONS, exist_ok=True)
+    for name in os.listdir(WOFI_APPS):
+        p = os.path.join(WOFI_APPS, name)
+        if os.path.islink(p) or os.path.isfile(p):
+            os.remove(p)
+    for sub in ("glib-2.0", "themes", "mime", "pixmaps"):
+        src = os.path.join("/usr/share", sub)
+        dst = os.path.join(WOFI_XDG, sub)
+        if os.path.lexists(dst):
+            if os.path.islink(dst) or os.path.isfile(dst):
+                os.unlink(dst)
+            else:
+                shutil.rmtree(dst, ignore_errors=True)
+        if os.path.exists(src):
+            os.symlink(src, dst)
+    for name in os.listdir(WOFI_ICONS):
+        p = os.path.join(WOFI_ICONS, name)
+        if os.path.islink(p):
+            os.unlink(p)
+        elif os.path.isdir(p):
+            shutil.rmtree(p, ignore_errors=True)
+    for idir in ("/usr/share/icons", os.path.join(HOME, ".local", "share", "icons")):
+        if not os.path.isdir(idir):
+            continue
+        for theme in os.listdir(idir):
+            src = os.path.join(idir, theme)
+            dst = os.path.join(WOFI_ICONS, theme)
+            if os.path.isdir(src) and not os.path.lexists(dst):
+                os.symlink(src, dst)
+
+
+def write_desktop(filename, name, exec_cmd, icon, comment="", categories="Application;", startup_wm="", keywords="", terminal="false", prefer_discrete=False):
+    lines = [
+        "[Desktop Entry]",
+        "Type=Application",
+        f"Name={name}",
+        f"Exec={exec_cmd}",
+        f"Icon={icon or 'application-x-executable'}",
+        f"Terminal={terminal}",
+        f"Categories={categories}",
+    ]
+    if comment:
+        lines.append(f"Comment={comment}")
+    if keywords:
+        lines.append(f"Keywords={keywords}")
+    if startup_wm:
+        lines.append(f"StartupWMClass={startup_wm}")
+    if prefer_discrete:
+        lines.append("PrefersNonDefaultGPU=true")
+        lines.append("X-KDE-RunOnDiscreteGpu=true")
+    path = os.path.join(WOFI_APPS, filename)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def find_system_desktop(candidates):
+    for d in SYS_APP_DIRS:
+        for name in candidates:
+            p = os.path.join(d, name)
+            if os.path.isfile(p):
+                return p
+    return None
+
+
+def find_happ():
+    # 1. Файл .desktop из пакета happ
+    try:
+        r = subprocess.run(["pacman", "-Ql", "happ"], capture_output=True, text=True, timeout=5)
+        if r.returncode == 0:
+            for line in r.stdout.splitlines():
+                parts = line.split(None, 1)
+                if len(parts) == 2 and parts[1].endswith(".desktop") and os.path.isfile(parts[1]):
+                    return ("desktop", parts[1])
+    except Exception:
+        pass
+    # 2. Поиск *happ*.desktop в системных каталогах
+    for d in SYS_APP_DIRS:
+        if not os.path.isdir(d):
+            continue
+        for fn in sorted(os.listdir(d)):
+            if "happ" in fn.lower() and fn.endswith(".desktop"):
+                return ("desktop", os.path.join(d, fn))
+    # 3. Исполняемый файл в PATH
+    for exe in ("happ", "Happ"):
+        p = shutil.which(exe)
+        if p:
+            return ("bin", p)
+    return None
+
+
+def find_sober():
+    # 1. Flatpak (официальный способ распространения Sober)
+    has_flatpak = shutil.which("flatpak") is not None
+    if has_flatpak:
+        for cmd in (["flatpak", "info", "org.vinegarhq.Sober"],):
+            try:
+                r = as_target_user(cmd)
+                if r.returncode == 0:
+                    dp = None
+                    for d in FLATPAK_APP_DIRS:
+                        cand = os.path.join(d, "org.vinegarhq.Sober.desktop")
+                        if os.path.isfile(cand):
+                            dp = cand
+                            break
+                    return ("flatpak", dp)
+            except Exception:
+                pass
+    for d in FLATPAK_APP_DIRS:
+        cand = os.path.join(d, "org.vinegarhq.Sober.desktop")
+        if os.path.isfile(cand) and has_flatpak:
+            return ("flatpak", cand)
+    # 2. Нативный пакет / бинарник (если установлен из AUR или вручную)
+    dp = find_system_desktop(["org.vinegarhq.Sober.desktop", "sober.desktop"])
+    if dp:
+        return ("desktop", dp)
+    p = shutil.which("sober")
+    if p:
+        return ("bin", p)
+    return None
+
+
+def main():
+    cleanup_legacy_hidden()
+    link_xdg_resources()
+    added = []
+    missing = []
+
+    # 1. Prism Launcher (Minecraft -> NVIDIA)
+    prism_bin = shutil.which("prismlauncher")
+    if prism_bin:
+        dp = find_system_desktop(["org.prismlauncher.PrismLauncher.desktop", "prismlauncher.desktop"])
+        meta = parse_desktop(dp)
+        icon = meta.get("icon", "org.prismlauncher.PrismLauncher")
+        write_desktop(
+            "prismlauncher.desktop",
+            "Prism Launcher",
+            "/usr/local/bin/wofi-exec /usr/local/bin/nvidia-run prismlauncher %U",
+            icon,
+            comment="Minecraft (NVIDIA PRIME)",
+            categories="Game;",
+            startup_wm=meta.get("startupwmclass", "org.prismlauncher.PrismLauncher"),
+            keywords="Minecraft;",
+            prefer_discrete=True,
+        )
+        added.append("Prism Launcher (NVIDIA)")
+    else:
+        missing.append("Prism Launcher (prismlauncher не найден)")
+
+    # 2. Sober (Roblox -> NVIDIA)
+    sober = find_sober()
+    if sober:
+        kind, val = sober
+        if kind == "flatpak":
+            meta = parse_desktop(val)
+            icon = resolve_icon_path(meta.get("icon", "org.vinegarhq.Sober"), FLATPAK_ICON_DIRS)
+            # Дублируем NVIDIA-переменные и через override, и через --env для надёжности внутри Flatpak-песочницы
+            try:
+                as_target_user([
+                    "flatpak", "override", "--user",
+                    "--env=__NV_PRIME_RENDER_OFFLOAD=1",
+                    "--env=__GLX_VENDOR_LIBRARY_NAME=nvidia",
+                    "--env=__VK_LAYER_NV_optimus=NVIDIA_only",
+                    "org.vinegarhq.Sober",
+                ])
+            except Exception:
+                pass
+            write_desktop(
+                "sober.desktop",
+                "Sober",
+                ("/usr/local/bin/wofi-exec /usr/local/bin/nvidia-run flatpak run "
+                 "--env=__NV_PRIME_RENDER_OFFLOAD=1 "
+                 "--env=__GLX_VENDOR_LIBRARY_NAME=nvidia "
+                 "--env=__VK_LAYER_NV_optimus=NVIDIA_only "
+                 "org.vinegarhq.Sober"),
+                icon,
+                comment="Roblox (NVIDIA PRIME)",
+                categories="Game;",
+                startup_wm=meta.get("startupwmclass", "org.vinegarhq.Sober"),
+                keywords="Roblox;",
+                prefer_discrete=True,
+            )
+            added.append("Sober (Flatpak, NVIDIA)")
+        elif kind == "desktop":
+            meta = parse_desktop(val)
+            cmd = clean_exec(meta.get("exec", ""))
+            if cmd:
+                write_desktop(
+                    "sober.desktop",
+                    meta.get("name", "Sober"),
+                    f"/usr/local/bin/wofi-exec /usr/local/bin/nvidia-run {cmd}",
+                    meta.get("icon", "sober"),
+                    comment="Roblox (NVIDIA PRIME)",
+                    categories="Game;",
+                    startup_wm=meta.get("startupwmclass", ""),
+                    keywords="Roblox;",
+                    terminal=meta.get("terminal", "false"),
+                    prefer_discrete=True,
+                )
+                added.append("Sober (NVIDIA)")
+            else:
+                missing.append("Sober (пустая команда Exec в .desktop)")
+        else:
+            write_desktop(
+                "sober.desktop",
+                "Sober",
+                f"/usr/local/bin/wofi-exec /usr/local/bin/nvidia-run {shlex.quote(val)}",
+                "sober",
+                comment="Roblox (NVIDIA PRIME)",
+                categories="Game;",
+                keywords="Roblox;",
+                prefer_discrete=True,
+            )
+            added.append("Sober (NVIDIA)")
+    else:
+        missing.append("Sober (не установлен; если используется Flatpak org.vinegarhq.Sober, установи его и запусти sync-wofi-apps)")
+
+    # 3. Steam (NVIDIA)
+    steam_bin = shutil.which("steam")
+    if steam_bin:
+        dp = find_system_desktop(["steam.desktop", "steam-native.desktop"])
+        meta = parse_desktop(dp)
+        write_desktop(
+            "steam.desktop",
+            "Steam",
+            "/usr/local/bin/wofi-exec /usr/local/bin/nvidia-run steam %U",
+            meta.get("icon", "steam"),
+            comment="Steam (NVIDIA PRIME)",
+            categories="Game;",
+            startup_wm=meta.get("startupwmclass", "steam"),
+            prefer_discrete=True,
+        )
+        added.append("Steam (NVIDIA)")
+    else:
+        missing.append("Steam (steam не найден)")
+
+    # 4. Firefox (Intel)
+    ff_bin = shutil.which("firefox")
+    if ff_bin:
+        dp = find_system_desktop(["firefox.desktop"])
+        meta = parse_desktop(dp)
+        write_desktop(
+            "firefox.desktop",
+            "Firefox",
+            "/usr/local/bin/wofi-exec firefox %u",
+            meta.get("icon", "firefox"),
+            comment="Web Browser (Intel)",
+            categories="Network;WebBrowser;",
+            startup_wm=meta.get("startupwmclass", "firefox"),
+        )
+        added.append("Firefox (Intel)")
+    else:
+        missing.append("Firefox (firefox не найден)")
+
+    # 5. HAPP (Intel)
+    happ = find_happ()
+    if happ:
+        kind, val = happ
+        if kind == "desktop":
+            meta = parse_desktop(val)
+            cmd = clean_exec(meta.get("exec", ""))
+            if cmd:
+                write_desktop(
+                    "happ.desktop",
+                    meta.get("name", "HAPP"),
+                    f"/usr/local/bin/wofi-exec {cmd}",
+                    meta.get("icon", "happ"),
+                    comment=meta.get("comment", "HAPP"),
+                    categories=meta.get("categories", "Network;"),
+                    startup_wm=meta.get("startupwmclass", ""),
+                    terminal=meta.get("terminal", "false"),
+                )
+                added.append("HAPP (Intel)")
+            else:
+                missing.append("HAPP (пустая команда Exec в .desktop)")
+        else:
+            write_desktop(
+                "happ.desktop",
+                "HAPP",
+                f"/usr/local/bin/wofi-exec {shlex.quote(val)}",
+                "happ",
+                categories="Network;",
+            )
+            added.append("HAPP (Intel)")
+    else:
+        missing.append("HAPP (не установлен; проверь установку пакета happ)")
+
+    if os.geteuid() == 0:
+        for root, dirs, files in os.walk(WOFI_XDG):
+            os.chown(root, UID, GID)
+            for fn in files:
+                p = os.path.join(root, fn)
+                if not os.path.islink(p):
+                    os.chown(p, UID, GID)
+
+    try:
+        os.remove(CACHE_FILE)
+    except OSError:
+        pass
+
+    print("Wofi меню (только разрешённые приложения):", ", ".join(added) if added else "нет")
+    if missing:
+        print("Wofi пропущено (не установлено / требует уточнения):")
+        for m in missing:
+            print("  -", m)
+
+
+if __name__ == "__main__":
+    main()

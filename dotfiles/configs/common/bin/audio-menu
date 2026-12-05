@@ -1,0 +1,440 @@
+#!/usr/bin/python3
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk, Pango
+
+try:
+    gi.require_version("GtkLayerShell", "0.1")
+    from gi.repository import GtkLayerShell
+except (ValueError, ImportError):
+    GtkLayerShell = None
+
+BAR_GAP = 38  # отступ сверху: высота waybar + небольшой зазор
+
+NAME = "audio-menu"
+LOCK = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), NAME + ".pid")
+FA_FONT = "FontAwesome"
+BASE_CSS = b"""
+* { font-family: "DejaVu Sans Mono", "FontAwesome", monospace; }
+window { background-color: rgba(4,7,5,0.60); }
+window.popup { background-color: rgba(0,0,0,0); }
+.pcard { padding: 14px 16px 12px 16px; border-radius: 16px; }
+.card { background-color: rgba(15,20,16,0.90); border: 1px solid rgba(169,204,130,0.45);
+border-radius: 20px; padding: 20px 24px 14px 24px; }
+.title { color: #e4ebe2; font-size: 14px; }
+.sub { color: #8a9a82; font-size: 10px; }
+.sect { color: #8a9a82; font-size: 9px; }
+.name { color: #e4ebe2; font-size: 11px; }
+.pct { color: #a8b8a0; font-size: 10px; }
+.err { color: #d98b7d; font-size: 10px; }
+.ok { color: #a9cc82; font-size: 10px; }
+.hint { color: #75846d; font-size: 9px; }
+button { background-image: none; background-color: rgba(169,204,130,0.06); color: #e4ebe2;
+border: 1px solid rgba(169,204,130,0.25); border-radius: 12px; box-shadow: none;
+padding: 2px 10px; min-height: 0; min-width: 0; }
+button:hover, button:focus { background-color: rgba(169,204,130,0.18); border-color: #a9cc82; }
+button.off { color: #d98b7d; border-color: rgba(217,139,125,0.45); }
+entry { background-image: none; background-color: rgba(169,204,130,0.06); color: #e4ebe2;
+border: 1px solid rgba(169,204,130,0.25); border-radius: 12px; box-shadow: none; padding: 3px 10px; min-height: 0; }
+entry:focus { border-color: #a9cc82; }
+scale trough { background-color: rgba(169,204,130,0.18); background-image: none; border: none;
+border-radius: 4px; min-height: 6px; }
+scale highlight { background-color: #a9cc82; background-image: none; border: none; border-radius: 4px; }
+scale slider { background-color: #e4ebe2; background-image: none; border: none; box-shadow: none;
+border-radius: 50%; min-width: 16px; min-height: 16px; margin: -5px; }
+scale.muted highlight { background-color: #75846d; }
+scale.muted slider { background-color: #a8b8a0; }
+scrolledwindow, viewport { background-color: transparent; }
+scrollbar slider { background-color: rgba(169,204,130,0.35); border-radius: 4px; min-width: 6px; min-height: 6px; margin: 0; }
+scrollbar { background: transparent; border: none; }
+"""
+
+
+def running():
+    try:
+        with open(LOCK) as f:
+            pid = int(f.read().strip())
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return pid if NAME.encode() in f.read() else 0
+    except Exception:
+        return 0
+
+
+def drop_lock():
+    try:
+        os.remove(LOCK)
+    except OSError:
+        pass
+
+
+def apply_css(screen, css):
+    for rule in re.findall(rb"[^{}]+\{[^{}]*\}", css):
+        prov = Gtk.CssProvider()
+        try:
+            prov.load_from_data(rule)
+        except GLib.Error:
+            continue
+        Gtk.StyleContext.add_provider_for_screen(screen, prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+
+def label(text, cls=None, xalign=0.5, chars=None):
+    lab = Gtk.Label(label=text, xalign=xalign)
+    if cls:
+        lab.get_style_context().add_class(cls)
+    if chars:
+        lab.set_width_chars(chars)
+    return lab
+
+
+class Glyph(Gtk.DrawingArea):
+    # иконка рисуется по центру реального контура глифа, а не по рамке строки,
+    # поэтому боковые отступы шрифта не сдвигают её вправо
+    def __init__(self, text, size, w=40, h=30, cls=None):
+        super().__init__()
+        self.text, self.size = text, size
+        self.set_size_request(w, h)
+        self.set_halign(Gtk.Align.CENTER)
+        self.set_valign(Gtk.Align.CENTER)
+        ctx = self.get_style_context()
+        ctx.add_class("icon")
+        if cls:
+            ctx.add_class(cls)
+        self.connect("draw", self.on_draw)
+
+    def set_text(self, text):
+        self.text = text
+        self.queue_draw()
+
+    def on_draw(self, widget, cr):
+        alloc = widget.get_allocation()
+        layout = widget.create_pango_layout(self.text)
+        fd = Pango.FontDescription()
+        fd.set_family(FA_FONT + ",Symbols Nerd Font Mono,Symbols Nerd Font")
+        fd.set_absolute_size(self.size * Pango.SCALE)
+        layout.set_font_description(fd)
+        ink, _logical = layout.get_pixel_extents()
+        x = round((alloc.width - ink.width) / 2 - ink.x)
+        y = round((alloc.height - ink.height) / 2 - ink.y)
+        Gtk.render_layout(widget.get_style_context(), cr, x, y, layout)
+        return False
+
+
+def sh(args, timeout=3, env=None):
+    try:
+        return subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=env)
+    except Exception:
+        return None
+
+
+def fire(args):
+    threading.Thread(target=sh, args=(args,), daemon=True).start()
+
+
+def use_layer(win):
+    """Делает окно слоем поверх всего (layer-shell). False - если не получилось."""
+    if GtkLayerShell is None:
+        return False
+    try:
+        if not GtkLayerShell.is_supported():
+            return False
+        GtkLayerShell.init_for_window(win)
+        GtkLayerShell.set_namespace(win, NAME)
+        GtkLayerShell.set_layer(win, GtkLayerShell.Layer.OVERLAY)
+        for edge in (GtkLayerShell.Edge.TOP, GtkLayerShell.Edge.BOTTOM,
+                     GtkLayerShell.Edge.LEFT, GtkLayerShell.Edge.RIGHT):
+            GtkLayerShell.set_anchor(win, edge, True)
+        GtkLayerShell.set_exclusive_zone(win, -1)
+        if hasattr(GtkLayerShell, "KeyboardMode"):
+            GtkLayerShell.set_keyboard_mode(win, GtkLayerShell.KeyboardMode.EXCLUSIVE)
+        else:
+            GtkLayerShell.set_keyboard_interactivity(win, True)
+        return True
+    except Exception:
+        return False
+
+
+def pointer_x():
+    """X курсора внутри его монитора и ширина монитора (логические пиксели)."""
+    try:
+        r = sh(["hyprctl", "cursorpos", "-j"], 2)
+        try:
+            cx = float(json.loads(r.stdout)["x"])
+        except ValueError:
+            cx = float(re.findall(r"-?\d+", r.stdout)[0])
+        mons = json.loads(sh(["hyprctl", "monitors", "-j"], 2).stdout)
+        for m in mons:
+            sc = float(m.get("scale", 1)) or 1.0
+            w = m["width"] / sc
+            if m["x"] <= cx < m["x"] + w:
+                return cx - m["x"], w
+    except Exception:
+        pass
+    return None, None
+
+
+def screen_width():
+    try:
+        disp = Gdk.Display.get_default()
+        mon = disp.get_primary_monitor() or disp.get_monitor(0)
+        return mon.get_geometry().width
+    except Exception:
+        return 1920
+
+
+class Overlay(Gtk.Window):
+    def __init__(self, extra_css=b"", popup=True):
+        super().__init__(title=NAME)
+        self.set_decorated(False)
+        self.is_popup = popup
+        self.layer = popup and use_layer(self)
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual:
+            self.set_visual(visual)
+        apply_css(screen, BASE_CSS + extra_css)
+        if self.layer:
+            self.get_style_context().add_class("popup")
+        bg = Gtk.EventBox()
+        bg.set_visible_window(False)
+        bg.connect("button-press-event", lambda w, e: self.quit())
+        self.hold = Gtk.EventBox()
+        self.hold.set_visible_window(False)
+        self.hold.set_halign(Gtk.Align.CENTER)
+        self.hold.set_valign(Gtk.Align.CENTER)
+        self.hold.connect("button-press-event", lambda w, e: True)
+        self.card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        ctx = self.card.get_style_context()
+        ctx.add_class("card")
+        if self.layer:
+            ctx.add_class("pcard")
+        self.hold.add(self.card)
+        bg.add(self.hold)
+        self.add(bg)
+        self.connect("key-press-event", self.on_key)
+        if not self.layer:
+            self.fullscreen()
+
+    def place_card(self):
+        """Всплывающее окно: под иконкой, на которую нажали (по позиции курсора)."""
+        if not self.layer:
+            return
+        cx, width = pointer_x()
+        if cx is None:
+            width = screen_width()
+            cx = width - 150
+        self.anchor_cx, self.mon_w = cx, width
+        self.hold.set_halign(Gtk.Align.START)
+        self.hold.set_valign(Gtk.Align.START)
+        self.hold.set_margin_top(BAR_GAP)
+        self.fit_card(self.card.get_preferred_width()[1])
+        # если содержимое потом стало шире (список сетей и т.п.) - сдвигаем обратно в экран
+        self.card.connect("size-allocate", lambda w, a: GLib.idle_add(self.fit_card, a.width))
+
+    def fit_card(self, cw):
+        x = int(max(8, min(self.anchor_cx - cw / 2, self.mon_w - cw - 8)))
+        if x != self.hold.get_margin_start():
+            self.hold.set_margin_start(x)
+
+    def on_key(self, w, ev):
+        k = Gdk.keyval_name(ev.keyval) or ""
+        if k == "Escape":
+            self.quit()
+            return True
+        return self.key(k, ev)
+
+    def key(self, name, ev):
+        return False
+
+    def quit(self):
+        self.destroy()
+
+
+def on_destroy(*_):
+    drop_lock()
+    Gtk.main_quit()
+
+
+def run(cls):
+    GLib.set_prgname(NAME)
+    GLib.set_application_name(NAME)
+    pid = running()
+    if pid:
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            pass
+        drop_lock()
+        return
+    w = cls()
+    w.connect("destroy", on_destroy)
+    w.show_all()      # сначала показываем: у скрытых виджетов ширина считается как 0
+    w.place_card()
+    try:
+        with open(LOCK, "w") as f:
+            f.write(str(os.getpid()))
+    except OSError:
+        pass
+    first = getattr(w, "first", None)
+    if first is not None:
+        first.grab_focus()
+    Gtk.main()
+
+
+EXTRA_CSS = b"""
+.row-name { color: #e4ebe2; font-size: 11px; }
+"""
+SINK = "@DEFAULT_AUDIO_SINK@"
+SOURCE = "@DEFAULT_AUDIO_SOURCE@"
+ICON_SPK = ("\uf028", "\uf026")
+ICON_MIC = ("\uf130", "\uf131")
+
+
+def wp_state(target):
+    r = sh(["wpctl", "get-volume", target])
+    if not r or r.returncode != 0:
+        return None
+    m = re.search(r"Volume:\s*([0-9.]+)", r.stdout)
+    if not m:
+        return None
+    return min(100, round(float(m.group(1)) * 100)), "[MUTED]" in r.stdout
+
+
+def app_streams():
+    r = sh(["pactl", "--format=json", "list", "sink-inputs"])
+    if not r or r.returncode != 0:
+        return []
+    try:
+        data = json.loads(r.stdout)
+    except ValueError:
+        return []
+    out = []
+    for s in data:
+        props = s.get("properties") or {}
+        name = (props.get("application.name") or props.get("application.process.binary")
+                or props.get("media.name") or "Приложение")
+        vols = []
+        for v in (s.get("volume") or {}).values():
+            try:
+                vols.append(int(str(v.get("value_percent", "0")).rstrip("%")))
+            except ValueError:
+                pass
+        out.append({"id": s.get("index"), "name": str(name), "vol": max(vols) if vols else 0,
+                    "mute": bool(s.get("mute"))})
+    return out
+
+
+class VolRow(Gtk.Box):
+    def __init__(self, title, vol, muted, icons, on_vol, on_mute):
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.icons, self.muted, self.on_vol, self.on_mute = icons, muted, on_vol, on_mute
+        self.pending = 0
+        self.btn = Gtk.Button()
+        self.glyph = Glyph(icons[1] if muted else icons[0], 15, 24, 22)
+        self.btn.add(self.glyph)
+        self.btn.set_size_request(42, 32)
+        self.btn.set_valign(Gtk.Align.CENTER)
+        self.btn.connect("clicked", self.on_click)
+        name = label(title, "row-name", xalign=0, chars=11)
+        name.set_max_width_chars(11)
+        name.set_ellipsize(Pango.EllipsizeMode.END)
+        self.scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        self.scale.set_draw_value(False)
+        self.scale.set_hexpand(True)
+        self.scale.set_size_request(150, -1)
+        self.scale.set_value(min(vol, 100))
+        self.pct = label(f"{vol}%", "pct", xalign=1, chars=4)
+        self.scale.connect("value-changed", self.changed)
+        self.pack_start(self.btn, False, False, 0)
+        self.pack_start(name, False, False, 0)
+        self.pack_start(self.scale, True, True, 0)
+        self.pack_start(self.pct, False, False, 0)
+        self.paint()
+
+    def paint(self):
+        self.glyph.set_text(self.icons[1] if self.muted else self.icons[0])
+        for w, cls in ((self.btn, "off"), (self.scale, "muted")):
+            ctx = w.get_style_context()
+            if self.muted:
+                ctx.add_class(cls)
+            else:
+                ctx.remove_class(cls)
+
+    def changed(self, scale):
+        v = int(scale.get_value())
+        self.pct.set_text(f"{v}%")
+        if self.pending:
+            GLib.source_remove(self.pending)
+        self.pending = GLib.timeout_add(70, self.push, v)
+
+    def push(self, v):
+        self.pending = 0
+        self.on_vol(v)
+        return False
+
+    def on_click(self, *_):
+        self.on_mute()
+        self.muted = not self.muted
+        self.paint()
+
+
+class AudioMenu(Overlay):
+    def __init__(self):
+        super().__init__(EXTRA_CSS)
+        self.first = None
+        card = self.card
+        card.set_spacing(10)
+        card.pack_start(label("Звук", "title", xalign=0), False, False, 0)
+
+        card.pack_start(label("ВЫВОД", "sect", xalign=0), False, False, 0)
+        st = wp_state(SINK)
+        if st:
+            row = VolRow("Динамики", st[0], st[1], ICON_SPK,
+                         lambda v: fire(["wpctl", "set-volume", SINK, f"{v / 100:.2f}"]),
+                         lambda: fire(["wpctl", "set-mute", SINK, "toggle"]))
+            self.first = row.scale
+            card.pack_start(row, False, False, 0)
+        else:
+            card.pack_start(label("устройство вывода не найдено", "err", xalign=0), False, False, 0)
+
+        card.pack_start(label("МИКРОФОН", "sect", xalign=0), False, False, 6)
+        st = wp_state(SOURCE)
+        if st:
+            row = VolRow("Микрофон", st[0], st[1], ICON_MIC,
+                         lambda v: fire(["wpctl", "set-volume", SOURCE, f"{v / 100:.2f}"]),
+                         lambda: fire(["wpctl", "set-mute", SOURCE, "toggle"]))
+            if self.first is None:
+                self.first = row.scale
+            card.pack_start(row, False, False, 0)
+        else:
+            card.pack_start(label("микрофон не найден", "sub", xalign=0), False, False, 0)
+
+        card.pack_start(label("ПРИЛОЖЕНИЯ", "sect", xalign=0), False, False, 6)
+        apps = app_streams()
+        if apps:
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            for a in apps:
+                sid = str(a["id"])
+                box.pack_start(VolRow(a["name"], a["vol"], a["mute"], ICON_SPK,
+                                      lambda v, sid=sid: fire(["pactl", "set-sink-input-volume", sid, f"{v}%"]),
+                                      lambda sid=sid: fire(["pactl", "set-sink-input-mute", sid, "toggle"])),
+                               False, False, 0)
+            sc = Gtk.ScrolledWindow()
+            sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            sc.set_propagate_natural_height(True)
+            sc.set_max_content_height(240)
+            sc.add(box)
+            card.pack_start(sc, False, False, 0)
+        else:
+            card.pack_start(label("сейчас ни одно приложение не играет", "sub", xalign=0), False, False, 0)
+
+
+
+if __name__ == "__main__":
+    run(AudioMenu)

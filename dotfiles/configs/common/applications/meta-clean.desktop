@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Очистка метаданных
+Comment=Удалить метаданные из фото и файлов
+Exec=/usr/local/bin/meta-clean %F
+Icon=edit-clear-all
+Terminal=false
+Categories=Utility;
+StartupWMClass=meta-clean

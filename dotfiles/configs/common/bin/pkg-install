@@ -1,0 +1,8 @@
+#!/bin/sh
+f="$(readlink -f "$1")"
+[ -f "$f" ] || { echo "Файл не найден: $1"; exit 1; }
+exec alacritty --title "Установка пакета Arch" -e sh -c '
+echo "Устанавливаю: $1"; echo
+sudo pacman -U --noconfirm "$1"
+echo; printf "Готово. Нажми Enter, чтобы закрыть..."; read _
+' sh "$f"

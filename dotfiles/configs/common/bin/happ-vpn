@@ -1,0 +1,659 @@
+#!/usr/bin/env python3
+# happ-vpn - включить/выключить VPN в Happ из waybar, ничего не открывая.
+# Нажимает пункт "Подключить/Отключить" в меню значка Happ в трее (DBus),
+# учитывает реальное состояние сети (TUN / системный прокси) и восстанавливает зависший трей.
+#   happ-vpn toggle      - переключить
+#   happ-vpn icon        - путь к иконке для waybar (вкл/выкл)
+#   happ-vpn label-line  - JSON для плавной надписи вкл/выкл
+#   happ-vpn debug       - показать, что скрипт видит в меню Happ и сети
+import fcntl
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import signal as py_signal
+import subprocess
+import sys
+import time
+
+RUN = os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid()
+K = float(os.environ.get("HAPP_VPN_TIME_SCALE", "1"))
+CFG = os.path.expanduser("~/.config/waybar")
+CACHE = RUN + "/happ-vpn.item"
+LABEL_FILE = RUN + "/happ-vpn.label"
+STATE_FILE = RUN + "/happ-vpn.state"
+WATCHER = "org.kde.StatusNotifierWatcher"
+SNI = "org.kde.StatusNotifierItem"
+DM = "com.canonical.dbusmenu"
+ME = os.environ.get("HAPP_VPN_SELF", "/usr/local/bin/happ-vpn")
+
+# Строго разделяем статусные строки ("Disconnected"/"Отключено") и кнопки действия ("Disconnect"/"Отключить")
+STATUS_OFF = re.compile(r"^\s*(?:disconnected|not\s+connected|offline|отключен[оа]?|отключ[её]н|не\s+подключен[оа]?|выключен[оа]?)\s*$", re.I)
+STATUS_ON = re.compile(r"^\s*(?:connected|online|подключен[оа]?|подключ[её]н|включен[оа]?)\s*$", re.I)
+DISC_ACT = re.compile(r"(?:\bdisconnect\b(?!ed)|\bturn\s*off\b|\bdisable\b|\bstop\b|\bотключить\b|\bвыключить\b|\bостановить\b)", re.I)
+CONN_ACT = re.compile(r"(?:\bconnect\b(?!ed)|\bturn\s*on\b|\benable\b|\bstart\b|\bподключить\b|\bвключить\b|\bзапустить\b)", re.I)
+VPN_WORD = re.compile(r"(?:\bvpn\b|\bproxy\b|\btunnel\b|туннел|прокси|подключ|включ)", re.I)
+SKIP = re.compile(r"(?:\bstartup\b|\bautostart\b|auto[- ]?connect|автозап|автозагр|автоподкл|\bsettings\b|настрой|\bquit\b|\bexit\b|выход|\bwindow\b|окно|\bshow\b|\bhide\b|показать|скрыть|\brouting\b|маршрут)", re.I)
+
+
+def nap(sec):
+    time.sleep(sec * K)
+
+
+def atomic_write(path, text):
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def invalidate_cache():
+    try:
+        os.remove(CACHE)
+    except OSError:
+        pass
+
+
+def read_state():
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            v = f.read().strip()
+        return v if v in ("on", "off") else None
+    except OSError:
+        return None
+
+
+def write_state(st):
+    if st in ("on", "off"):
+        atomic_write(STATE_FILE, st)
+
+
+def run(*args, timeout=4):
+    try:
+        r = subprocess.run(["busctl", "--user", "--json=short", *args],
+                           capture_output=True, text=True, timeout=timeout)
+    except Exception:
+        return False, None
+    data = None
+    if r.stdout.strip():
+        try:
+            data = json.loads(r.stdout)
+        except ValueError:
+            pass
+    return r.returncode == 0, data
+
+
+def unwrap(v):
+    while isinstance(v, dict) and set(v.keys()) == {"type", "data"}:
+        v = v["data"]
+    return v
+
+
+def find_node(x):
+    x = unwrap(x)
+    if isinstance(x, list):
+        if (len(x) == 3 and isinstance(unwrap(x[0]), int)
+                and isinstance(unwrap(x[1]), dict) and isinstance(unwrap(x[2]), list)):
+            return x
+        for e in x:
+            r = find_node(e)
+            if r:
+                return r
+    return None
+
+
+def tray_items():
+    ok, d = run("get-property", WATCHER, "/StatusNotifierWatcher", WATCHER, "RegisteredStatusNotifierItems")
+    out = []
+    if not ok or not d:
+        return out
+    for s in unwrap(d) or []:
+        if "/" in s:
+            svc, path = s.split("/", 1)
+            out.append((svc, "/" + path))
+        else:
+            out.append((s, "/StatusNotifierItem"))
+    return out
+
+
+def is_happ(svc, path):
+    text = svc + path
+    for prop in ("Id", "Title"):
+        ok, d = run("get-property", svc, path, SNI, prop)
+        if ok and d:
+            text += " " + str(unwrap(d))
+    if re.search("happ", text, re.I):
+        return True
+    ok, d = run("call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                "org.freedesktop.DBus", "GetConnectionUnixProcessID", "s", svc)
+    if ok and d:
+        pid = unwrap(d)
+        pid = pid[0] if isinstance(pid, list) else pid
+        try:
+            with open("/proc/%s/cmdline" % pid, "rb") as f:
+                cmd = f.read().lower()
+            return b"happ" in cmd and b"happ-vpn" not in cmd
+        except OSError:
+            pass
+    return False
+
+
+def menu_path(svc, path):
+    ok, d = run("get-property", svc, path, SNI, "Menu")
+    return unwrap(d) if ok and d else None
+
+
+def sni_info(svc, path):
+    info = {}
+    for prop in ("IconName", "OverlayIconName", "Title", "Status", "ToolTip"):
+        ok, d = run("get-property", svc, path, SNI, prop, timeout=2)
+        if ok and d:
+            info[prop] = unwrap(d)
+    return info
+
+
+def collect_nodes(node, out):
+    for ch in unwrap(node[2]):
+        n = find_node(ch)
+        if not n:
+            continue
+        props = {k: unwrap(v) for k, v in unwrap(n[1]).items()}
+        children = unwrap(n[2])
+        lbl = re.sub(r"[_&]", "", str(props.get("label", ""))).strip()
+        ts = props.get("toggle-state", -1)
+        try:
+            ts = int(ts)
+        except (TypeError, ValueError):
+            ts = -1
+        out.append({
+            "id": unwrap(n[0]),
+            "label": lbl,
+            "enabled": props.get("enabled", True) is not False,
+            "visible": props.get("visible", True) is not False,
+            "sep": props.get("type") == "separator",
+            "toggle_type": str(props.get("toggle-type", "") or ""),
+            "toggle_state": ts,
+            "sub": bool(children),
+        })
+        if children:
+            collect_nodes(n, out)
+
+
+def layout(svc, menu, refresh=False):
+    if refresh:
+        ok, upd = run("call", svc, menu, DM, "AboutToShow", "i", "0")
+        need_upd = False
+        if ok and upd:
+            u = unwrap(upd)
+            if isinstance(u, list) and u:
+                need_upd = bool(unwrap(u[0]))
+            elif isinstance(u, bool):
+                need_upd = u
+        if need_upd:
+            nap(0.08)
+    ok, d = run("call", svc, menu, DM, "GetLayout", "iias", "0", "-1", "0")
+    if not ok or not d:
+        ok, d = run("call", svc, menu, DM, "GetLayout", "iias", "0", "10", "0")
+    if not ok or not d:
+        return None
+    node = find_node(d.get("data") if isinstance(d, dict) else d)
+    if not node:
+        return None
+    out = []
+    collect_nodes(node, out)
+    # Qt QDBusMenu иногда отдаёт пустое меню до первого AboutToShow(0)
+    if not out and not refresh:
+        return layout(svc, menu, refresh=True)
+    return out
+
+
+def get_menu(refresh=False):
+    """(svc, menu, entries, path) для Happ в трее или None, если Happ не найден."""
+    try:
+        with open(CACHE, encoding="utf-8") as f:
+            cached = json.load(f)
+        if isinstance(cached, list) and len(cached) >= 2:
+            svc, menu = cached[0], cached[1]
+            path = cached[2] if len(cached) >= 3 else "/StatusNotifierItem"
+            ent = layout(svc, menu, refresh=refresh)
+            if ent:
+                return svc, menu, ent, path
+    except (OSError, ValueError):
+        pass
+    invalidate_cache()
+    for svc, path in tray_items():
+        if not is_happ(svc, path):
+            continue
+        menu = menu_path(svc, path)
+        ent = layout(svc, menu, refresh=refresh) if menu else None
+        if ent:
+            atomic_write(CACHE, json.dumps([svc, menu, path]))
+            return svc, menu, ent, path
+    return None
+
+
+def happ_pids():
+    """PID пользовательского GUI-процесса Happ (без happd и happ-vpn)."""
+    uid = os.getuid()
+    pids = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == os.getpid():
+            continue
+        try:
+            st = os.stat("/proc/%d" % pid)
+            if st.st_uid != uid:
+                continue
+            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                raw = f.read()
+            if not raw:
+                continue
+            args = [a.decode("utf-8", "ignore") for a in raw.split(b"\0") if a]
+            if not args:
+                continue
+            exe = os.path.basename(args[0]).lower()
+            exe_path = args[0].lower()
+            full = " ".join(args).lower()
+            if "happ-vpn" in full or exe in ("happd", "pgrep", "pkill", "sh", "bash", "dash"):
+                continue
+            if exe.startswith("happ") or "/happ/" in exe_path or "/happ-desktop" in exe_path:
+                pids.append(pid)
+        except OSError:
+            continue
+    return pids
+
+
+def happ_running():
+    pids = happ_pids()
+    if not pids:
+        return ""
+    lines = []
+    for p in pids:
+        try:
+            with open("/proc/%d/cmdline" % p, "rb") as f:
+                cmd = f.read().replace(b"\0", b" ").decode("utf-8", "ignore").strip()
+            lines.append("%d %s" % (p, cmd))
+        except OSError:
+            lines.append(str(p))
+    return "\n".join(lines)
+
+
+def kill_happ():
+    pids = happ_pids()
+    if not pids:
+        return
+    for p in pids:
+        try:
+            os.kill(p, py_signal.SIGTERM)
+        except OSError:
+            pass
+    for _ in range(30):
+        if not happ_pids():
+            break
+        nap(0.1)
+    for p in happ_pids():
+        try:
+            os.kill(p, py_signal.SIGKILL)
+        except OSError:
+            pass
+    invalidate_cache()
+
+
+def system_vpn_active():
+    """Проверяет реальное состояние VPN на уровне ОС (TUN-интерфейс или системный прокси)."""
+    ignore_if = ("lo", "docker", "veth", "br-", "virbr", "tailscale", "wg")
+    for path in glob.glob("/sys/class/net/*"):
+        iface = os.path.basename(path)
+        low = iface.lower()
+        if low.startswith(ignore_if):
+            continue
+        is_tun = os.path.exists(os.path.join(path, "tun_flags")) or low.startswith("happ")
+        if not is_tun:
+            continue
+        try:
+            with open(os.path.join(path, "flags"), encoding="utf-8") as f:
+                flags = int(f.read().strip(), 16)
+            oper = ""
+            op_path = os.path.join(path, "operstate")
+            if os.path.exists(op_path):
+                with open(op_path, encoding="utf-8") as f:
+                    oper = f.read().strip().lower()
+            if (flags & 0x1) and ((flags & 0x40) or oper != "down"):
+                return True, "tun:%s" % iface
+        except (OSError, ValueError):
+            continue
+
+    if happ_pids() and shutil.which("gsettings"):
+        try:
+            r = subprocess.run(["gsettings", "get", "org.gnome.system.proxy", "mode"],
+                               capture_output=True, text=True, timeout=1.5)
+            if r.returncode == 0 and r.stdout.strip().strip("'\"") == "manual":
+                return True, "gnome-proxy:manual"
+        except Exception:
+            pass
+    return False, "none"
+
+
+def sni_text(sni):
+    parts = []
+    if not sni:
+        return ""
+    for k in ("Title", "IconName", "OverlayIconName", "Status"):
+        v = sni.get(k)
+        if isinstance(v, str) and v:
+            parts.append(v)
+    tt = sni.get("ToolTip")
+    if isinstance(tt, list):
+        for item in tt:
+            u = unwrap(item)
+            if isinstance(u, str) and u:
+                parts.append(u)
+    elif isinstance(tt, str) and tt:
+        parts.append(tt)
+    return " ".join(parts)
+
+
+def classify(entries, sni=None):
+    vis = [e for e in entries if e["visible"] and not e["sep"] and not SKIP.search(e["label"])]
+    act = [e for e in vis if e["enabled"] and not e["sub"]]
+
+    # 1. Прямая кнопка действия в меню
+    for e in act:
+        if DISC_ACT.search(e["label"]) and not STATUS_OFF.match(e["label"]):
+            return "on", e
+    for e in act:
+        if CONN_ACT.search(e["label"]) and not STATUS_ON.match(e["label"]):
+            return "off", e
+
+    # 2. Переключатель с галочкой/радио (toggle-type / toggle-state)
+    for e in act:
+        if e.get("toggle_type") in ("checkmark", "radio") and e.get("toggle_state") in (0, 1):
+            if VPN_WORD.search(e["label"]) or not e["label"]:
+                return ("on" if e["toggle_state"] == 1 else "off"), e
+
+    # 3. Явный статус в неактивной строке меню или SNI ToolTip + кнопка-переключатель
+    hint_state = None
+    for e in vis:
+        if STATUS_OFF.match(e["label"]):
+            hint_state = "off"
+            break
+        if STATUS_ON.match(e["label"]):
+            hint_state = "on"
+            break
+    if hint_state is None and sni:
+        txt = sni_text(sni)
+        if re.search(r"\bdisconnected\b|отключен[оа]?|не\s+подключен", txt, re.I):
+            hint_state = "off"
+        elif re.search(r"\bconnected\b|подключен[оа]?", txt, re.I):
+            hint_state = "on"
+
+    fallback = next((e for e in act if VPN_WORD.search(e["label"])), None)
+    return hint_state, fallback
+
+
+def current(refresh=False):
+    """(состояние 'on'/'off', пункт меню для клика, данные меню, sys_on)."""
+    sys_on, _ = system_vpn_active()
+    running = bool(happ_pids())
+    if not running and not sys_on:
+        return "off", None, None, False
+    m = get_menu(refresh=refresh)
+    if not m:
+        return ("on" if sys_on else "off"), None, None, sys_on
+    svc, menu, ent, path = m
+    sni = sni_info(svc, path) if path else None
+    menu_st, entry = classify(ent, sni)
+    if sys_on:
+        st = "on"
+    elif menu_st == "off":
+        st = "off"
+    elif menu_st == "on":
+        txt = sni_text(sni)
+        if txt and re.search(r"\bdisconnected\b|отключен[оа]?|не\s+подключен", txt, re.I):
+            st = "off"
+        else:
+            st = "on"
+    else:
+        st = "off"
+    return st, entry, m, sys_on
+
+
+def signal(n):
+    subprocess.run(["pkill", "-RTMIN+%d" % n, "-x", "waybar"], stderr=subprocess.DEVNULL)
+
+
+def launch():
+    exe = shutil.which("happ") or shutil.which("happ-desktop") or shutil.which("Happ")
+    if not exe:
+        candidates = (
+            glob.glob(os.path.expanduser("~/.local/share/applications/*[Hh]app*.desktop"))
+            + glob.glob("/usr/share/applications/*[Hh]app*.desktop")
+        )
+        for desk in candidates:
+            try:
+                with open(desk, encoding="utf-8") as f:
+                    for line in f:
+                        if line.startswith("Exec="):
+                            exe = re.sub(r"\s+%[a-zA-Z]", "", line[5:]).strip()
+                            break
+            except OSError:
+                pass
+            if exe:
+                break
+    if not exe:
+        for p in ("/opt/happ/Happ", "/opt/Happ/Happ", "/opt/happ-desktop/happ-desktop"):
+            if os.path.isfile(p) and os.access(p, os.X_OK):
+                exe = p
+                break
+    if exe:
+        try:
+            argv = shlex.split(exe)
+            subprocess.Popen(argv, start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            subprocess.Popen(exe, shell=True, start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    return False
+
+
+def click_entry(svc, menu, entry):
+    run("call", svc, menu, DM, "AboutToShow", "i", "0")
+    run("call", svc, menu, DM, "Event", "isvu", str(entry["id"]), "clicked", "s", "",
+        str(int(time.time()) & 0xFFFFFFFF))
+
+
+def wait_for_menu(timeout_steps=40):
+    for _ in range(timeout_steps):
+        nap(0.5)
+        st, entry, m, sys_on = current(refresh=True)
+        if m is not None and entry is not None:
+            return st, entry, m, sys_on
+    return "off", None, None, False
+
+
+def toggle():
+    lk = open(RUN + "/happ-vpn-toggle.lock", "w")
+    try:
+        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return  # предыдущее переключение ещё идёт - клик игнорируем
+
+    st, entry, m, sys_on = current(refresh=True)
+    if m is None or entry is None:
+        if not happ_pids():
+            if not launch():
+                print("happ-vpn: Happ не найден", file=sys.stderr)
+                return
+            st, entry, m, sys_on = wait_for_menu(40)
+            nap(1)
+            st, entry, m, sys_on = current(refresh=True)
+        else:
+            # Happ запущен, но меню в трее пропало или зависло (часто после выключения из самого окна)
+            invalidate_cache()
+            nap(0.5)
+            st, entry, m, sys_on = current(refresh=True)
+            if (m is None or entry is None) and not sys_on:
+                kill_happ()
+                if not launch():
+                    print("happ-vpn: не удалось перезапустить Happ", file=sys.stderr)
+                    return
+                st, entry, m, sys_on = wait_for_menu(40)
+                nap(1)
+                st, entry, m, sys_on = current(refresh=True)
+
+    if entry is None or m is None:
+        print("happ-vpn: в меню Happ нет пункта подключения. Запусти: happ-vpn debug", file=sys.stderr)
+        return
+
+    want = "off" if st == "on" else "on"
+    was_sys_on = sys_on
+    click_entry(m[0], m[1], entry)
+
+    reached = False
+    restarted = False
+    retried_stale = False
+    for i in range(24):
+        nap(0.5)
+        st2, entry2, m2, sys2 = current(refresh=True)
+        signal(9)
+        # Если до клика VPN уже был выключен, но Qt-меню держало старую надпись "Disconnect",
+        # то после первого клика меню просыпается и показывает "Connect" — сразу жмём "Connect".
+        if (not retried_stale and want == "off" and not was_sys_on and not sys2
+                and st2 == "off" and entry2 is not None and m2 is not None):
+            retried_stale = True
+            want = "on"
+            click_entry(m2[0], m2[1], entry2)
+            continue
+        if st2 == want:
+            reached = True
+            st = st2
+            break
+        # Если хотели включить, но через 4 секунды зависший трей никак не отреагировал — перезапускаем GUI Happ.
+        if not restarted and i >= 7 and want == "on" and not sys2:
+            restarted = True
+            kill_happ()
+            if launch():
+                st3, entry3, m3, _ = wait_for_menu(30)
+                if entry3 is not None and m3 is not None:
+                    if st3 == "on":
+                        reached = True
+                        st = "on"
+                        break
+                    click_entry(m3[0], m3[1], entry3)
+
+    final_st = want if reached else current(refresh=False)[0]
+    write_state(final_st)
+    signal(9)
+    if reached:
+        subprocess.Popen([ME, "label", want], start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def put_label(text, cls):
+    atomic_write(LABEL_FILE, json.dumps({"text": text, "class": cls}, ensure_ascii=False))
+    signal(8)
+
+
+def label(state):
+    # надписи идут строго по очереди: следующая ждёт, пока предыдущая исчезнет + пауза
+    lk = open(RUN + "/happ-vpn-label.lock", "w")
+    fcntl.flock(lk, fcntl.LOCK_EX)
+    txt = "вкл" if state == "on" else "выкл"
+    put_label(txt, ["pre", state])    # невидимый
+    nap(0.15)
+    put_label(txt, ["show", state])   # плавно появляется
+    nap(2.6)
+    put_label(txt, ["hide", state])   # плавно исчезает
+    nap(0.8)
+    put_label("", "")                 # модуль скрыт, места не занимает
+    nap(2.0)                          # пауза между надписями
+
+
+def label_line():
+    try:
+        with open(LABEL_FILE, encoding="utf-8") as f:
+            print(f.read())
+    except OSError:
+        print('{"text": ""}')
+
+
+def toggle_busy():
+    try:
+        lk = open(RUN + "/happ-vpn-toggle.lock", "a+")
+        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(lk, fcntl.LOCK_UN)
+        lk.close()
+        return False
+    except OSError:
+        return True
+
+
+def icon():
+    st = current(refresh=False)[0]
+    prev = read_state()
+    write_state(st)
+    if prev in ("on", "off") and prev != st and not toggle_busy():
+        subprocess.Popen([ME, "label", st], start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    path = "%s/happ-%s.png" % (CFG, "on" if st == "on" else "off")
+    if os.path.exists(path):
+        print(path)
+        print("Happ VPN: %s (клик - %s)" % (("включён", "выключить") if st == "on" else ("выключен", "включить")))
+
+
+def debug():
+    print("процесс Happ:", happ_running() or "не запущен")
+    sys_on, sys_reason = system_vpn_active()
+    print("состояние сети (OS):", "активен (%s)" % sys_reason if sys_on else "выключен")
+    ok, _ = run("get-property", WATCHER, "/StatusNotifierWatcher", WATCHER, "IsStatusNotifierHostRegistered")
+    print("StatusNotifierWatcher (waybar tray):", "есть" if ok else "НЕТ")
+    items = tray_items()
+    print("значки в трее:", items or "нет")
+    for svc, path in items:
+        print("--- значок", svc, path)
+        print("  похож на Happ:", is_happ(svc, path))
+        for prop in ("Id", "Title", "Menu", "ItemIsMenu", "IconName", "Status", "ToolTip"):
+            ok, d = run("get-property", svc, path, SNI, prop)
+            print("  %s: %s" % (prop, json.dumps(d, ensure_ascii=False) if ok else "ошибка/нет свойства"))
+        menu = menu_path(svc, path)
+        if menu:
+            ok, d = run("call", svc, menu, DM, "GetLayout", "iias", "0", "-1", "0")
+            raw = json.dumps(d, ensure_ascii=False) if ok else "ошибка вызова GetLayout"
+            print("  GetLayout:", raw[:1500])
+            ent = layout(svc, menu, refresh=True)
+            print("  разобрано пунктов:", None if ent is None else [(e["id"], e["label"], e["toggle_state"]) for e in ent])
+    st, entry, m, _ = current(refresh=True)
+    if m:
+        print("Happ найден. состояние:", st, "| кликаю по:", entry and entry["label"])
+    else:
+        print("Happ в трее не найден. итоговое состояние:", st)
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "toggle"
+    if cmd == "toggle":
+        toggle()
+    elif cmd == "label":
+        if len(sys.argv) < 3 or sys.argv[2] not in ("on", "off"):
+            print("Использование: happ-vpn label on|off", file=sys.stderr)
+            sys.exit(2)
+        label(sys.argv[2])
+    elif cmd == "label-line":
+        label_line()
+    elif cmd == "icon":
+        icon()
+    elif cmd == "debug":
+        debug()
+    else:
+        print(__doc__)
